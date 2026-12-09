@@ -1,0 +1,1023 @@
+diff --git a/.gitignore b/.gitignore
+index 5797fac..143bb28 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -3,3 +3,5 @@ build/
+ *.wav
+ *.safetensors
+ *.bin
++.gradle/
++local.properties
+diff --git a/app-test/README.md b/app-test/README.md
+new file mode 100644
+index 0000000..1d85cdb
+--- /dev/null
++++ b/app-test/README.md
+@@ -0,0 +1,13 @@
++# Stem Test app
++
++A small Android app to try the engine before moving it into another app:
++pick a song, download or pick the model, split it into 6 stems, play each stem.
++
++- Package: `com.androidemucs.stemtest` (the JNI class is
++  `com.androidemucs.stemtest.NativeEngine`, set in `app/src/main/cpp/CMakeLists.txt`).
++- Build: run the **Build test APK** workflow in GitHub Actions, then download
++  the `stemtest-apk` artifact.
++- Moving the feature into another app: copy `NativeEngine.kt`,
++  `AudioDecoder.kt`, the `separate` call from `MainActivity.startSeparation`,
++  and the three CMake lines from `app/src/main/cpp/CMakeLists.txt`
++  (change the class name to your own package).
+diff --git a/app-test/app/build.gradle.kts b/app-test/app/build.gradle.kts
+new file mode 100644
+index 0000000..18af145
+--- /dev/null
++++ b/app-test/app/build.gradle.kts
+@@ -0,0 +1,45 @@
++plugins {
++    id("com.android.application")
++    id("org.jetbrains.kotlin.android")
++}
++
++android {
++    namespace = "com.androidemucs.stemtest"
++    compileSdk = 35
++    ndkVersion = "27.2.12479018"
++
++    defaultConfig {
++        applicationId = "com.androidemucs.stemtest"
++        minSdk = 29
++        targetSdk = 34
++        versionCode = 1
++        versionName = "0.1"
++        ndk { abiFilters += "arm64-v8a" }
++        externalNativeBuild {
++            cmake { arguments("-DANDROID_STL=c++_shared") }
++        }
++    }
++
++    externalNativeBuild {
++        cmake {
++            path = file("src/main/cpp/CMakeLists.txt")
++            version = "3.22.1"
++        }
++    }
++
++    buildTypes {
++        release {
++            isMinifyEnabled = false
++            // Signed with the debug key so the APK installs directly.
++            signingConfig = signingConfigs.getByName("debug")
++        }
++    }
++
++    compileOptions {
++        sourceCompatibility = JavaVersion.VERSION_17
++        targetCompatibility = JavaVersion.VERSION_17
++    }
++    kotlinOptions { jvmTarget = "17" }
++
++    lint { checkReleaseBuilds = false }
++}
+diff --git a/app-test/app/src/main/AndroidManifest.xml b/app-test/app/src/main/AndroidManifest.xml
+new file mode 100644
+index 0000000..ebdda75
+--- /dev/null
++++ b/app-test/app/src/main/AndroidManifest.xml
+@@ -0,0 +1,20 @@
++<?xml version="1.0" encoding="utf-8"?>
++<manifest xmlns:android="http://schemas.android.com/apk/res/android">
++
++    <uses-permission android:name="android.permission.INTERNET" />
++
++    <application
++        android:allowBackup="false"
++        android:label="Stem Test"
++        android:theme="@android:style/Theme.DeviceDefault.DayNight">
++        <activity
++            android:name=".MainActivity"
++            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
++            android:exported="true">
++            <intent-filter>
++                <action android:name="android.intent.action.MAIN" />
++                <category android:name="android.intent.category.LAUNCHER" />
++            </intent-filter>
++        </activity>
++    </application>
++</manifest>
+diff --git a/app-test/app/src/main/cpp/CMakeLists.txt b/app-test/app/src/main/cpp/CMakeLists.txt
+new file mode 100644
+index 0000000..02de6d9
+--- /dev/null
++++ b/app-test/app/src/main/cpp/CMakeLists.txt
+@@ -0,0 +1,11 @@
++# Builds the demucs-android engine (repository root) plus its JNI binding,
++# registered on com.androidemucs.stemtest.NativeEngine.
++cmake_minimum_required(VERSION 3.22.1)
++project(stemtest LANGUAGES CXX)
++
++set(CMAKE_BUILD_TYPE Release)
++set(SDENGINE_JNI ON)
++set(SDENGINE_JNI_CLASS "com/androidemucs/stemtest/NativeEngine")
++
++# app-test/app/src/main/cpp -> repository root is five levels up.
++add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." "${CMAKE_BINARY_DIR}/engine")
+diff --git a/app-test/app/src/main/kotlin/com/androidemucs/stemtest/AudioDecoder.kt b/app-test/app/src/main/kotlin/com/androidemucs/stemtest/AudioDecoder.kt
+new file mode 100644
+index 0000000..ab7b0c0
+--- /dev/null
++++ b/app-test/app/src/main/kotlin/com/androidemucs/stemtest/AudioDecoder.kt
+@@ -0,0 +1,127 @@
++package com.androidemucs.stemtest
++
++import android.content.Context
++import android.media.AudioFormat
++import android.media.MediaCodec
++import android.media.MediaExtractor
++import android.media.MediaFormat
++import android.net.Uri
++import java.io.BufferedOutputStream
++import java.io.File
++import java.io.FileOutputStream
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++import java.util.concurrent.CancellationException
++
++/** Decodes any audio file Android can play into raw interleaved float32 PCM. */
++object AudioDecoder {
++    class Result(val sampleRate: Int, val channels: Int, val seconds: Double)
++
++    fun decodeToRawFloat(
++        context: Context,
++        uri: Uri,
++        out: File,
++        onProgress: (Float) -> Unit,
++        cancelled: () -> Boolean,
++    ): Result {
++        val extractor = MediaExtractor()
++        var codec: MediaCodec? = null
++        try {
++            extractor.setDataSource(context, uri, null)
++            var track = -1
++            var inFormat: MediaFormat? = null
++            for (i in 0 until extractor.trackCount) {
++                val f = extractor.getTrackFormat(i)
++                if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
++                    track = i
++                    inFormat = f
++                    break
++                }
++            }
++            if (track < 0 || inFormat == null) throw IllegalStateException("File ini tidak punya trek audio")
++            extractor.selectTrack(track)
++
++            val mime = inFormat.getString(MediaFormat.KEY_MIME)!!
++            val durationUs = if (inFormat.containsKey(MediaFormat.KEY_DURATION)) inFormat.getLong(MediaFormat.KEY_DURATION) else 0L
++            var rate = inFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
++            var channels = inFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
++            var isFloat = false
++
++            val c = MediaCodec.createDecoderByType(mime)
++            codec = c
++            c.configure(inFormat, null, null, 0)
++            c.start()
++
++            val info = MediaCodec.BufferInfo()
++            var inputDone = false
++            var outputDone = false
++            var frames = 0L
++            var lastReport = -1
++            var conv = ByteBuffer.allocate(0).order(ByteOrder.LITTLE_ENDIAN)
++
++            BufferedOutputStream(FileOutputStream(out), 1 shl 16).use { os ->
++                while (!outputDone) {
++                    if (cancelled()) throw CancellationException("cancelled")
++                    if (!inputDone) {
++                        val ii = c.dequeueInputBuffer(10_000)
++                        if (ii >= 0) {
++                            val buf = c.getInputBuffer(ii)!!
++                            val n = extractor.readSampleData(buf, 0)
++                            if (n < 0) {
++                                c.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
++                                inputDone = true
++                            } else {
++                                c.queueInputBuffer(ii, 0, n, extractor.sampleTime, 0)
++                                extractor.advance()
++                            }
++                        }
++                    }
++                    val oi = c.dequeueOutputBuffer(info, 10_000)
++                    if (oi >= 0) {
++                        if (info.size > 0) {
++                            val ob = c.getOutputBuffer(oi)!!
++                            ob.position(info.offset)
++                            ob.limit(info.offset + info.size)
++                            ob.order(ByteOrder.LITTLE_ENDIAN)
++                            if (isFloat) {
++                                val arr = ByteArray(info.size)
++                                ob.get(arr)
++                                os.write(arr)
++                                frames += info.size / (4L * channels)
++                            } else {
++                                val sb = ob.asShortBuffer()
++                                val n = sb.remaining()
++                                if (conv.capacity() < n * 4) conv = ByteBuffer.allocate(n * 4).order(ByteOrder.LITTLE_ENDIAN)
++                                conv.clear()
++                                for (k in 0 until n) conv.putFloat(sb.get() / 32768f)
++                                os.write(conv.array(), 0, n * 4)
++                                frames += n / channels
++                            }
++                        }
++                        if (durationUs > 0) {
++                            val pct = (info.presentationTimeUs * 100 / durationUs).toInt().coerceIn(0, 100)
++                            if (pct != lastReport) {
++                                lastReport = pct
++                                onProgress(pct / 100f)
++                            }
++                        }
++                        c.releaseOutputBuffer(oi, false)
++                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
++                    } else if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
++                        val nf = c.outputFormat
++                        rate = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE)
++                        channels = nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
++                        isFloat = nf.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
++                            nf.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT
++                    }
++                }
++            }
++            if (frames <= 0) throw IllegalStateException("Tidak ada audio yang berhasil didekode")
++            return Result(rate, channels, frames.toDouble() / rate)
++        } finally {
++            try { codec?.stop() } catch (_: Exception) {}
++            try { codec?.release() } catch (_: Exception) {}
++            extractor.release()
++        }
++    }
++}
+diff --git a/app-test/app/src/main/kotlin/com/androidemucs/stemtest/MainActivity.kt b/app-test/app/src/main/kotlin/com/androidemucs/stemtest/MainActivity.kt
+new file mode 100644
+index 0000000..355d987
+--- /dev/null
++++ b/app-test/app/src/main/kotlin/com/androidemucs/stemtest/MainActivity.kt
+@@ -0,0 +1,623 @@
++package com.androidemucs.stemtest
++
++import android.app.Activity
++import android.app.ActivityManager
++import android.content.Intent
++import android.graphics.drawable.GradientDrawable
++import android.media.MediaPlayer
++import android.net.Uri
++import android.os.Bundle
++import android.os.Handler
++import android.os.Looper
++import android.os.SystemClock
++import android.provider.OpenableColumns
++import android.view.Gravity
++import android.view.View
++import android.view.ViewGroup.LayoutParams.MATCH_PARENT
++import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
++import android.view.WindowManager
++import android.widget.Button
++import android.widget.LinearLayout
++import android.widget.ProgressBar
++import android.widget.RadioButton
++import android.widget.RadioGroup
++import android.widget.ScrollView
++import android.widget.Switch
++import android.widget.TextView
++import android.widget.Toast
++import java.io.File
++import java.io.FileOutputStream
++import java.io.IOException
++import java.net.HttpURLConnection
++import java.net.URL
++import java.security.MessageDigest
++import java.util.concurrent.CancellationException
++
++class MainActivity : Activity() {
++    private companion object {
++        const val REQ_MODEL = 1
++        const val REQ_SONG = 2
++        const val MODEL_NAME = "htdemucs_6s.safetensors"
++        const val MODEL_URL =
++            "https://huggingface.co/adefossez/HTDemucs-6s/resolve/3c5ee475be622df764938de97e4281a7b07ffa58/5c90dfd2.safetensors"
++        const val MODEL_SHA = "d2a1745f0744721f6b8ca5bf469b67c651ea5ed1b52998cab033b2158609d411"
++    }
++
++    private val ui = Handler(Looper.getMainLooper())
++    private val prefs by lazy { getSharedPreferences("stemtest", MODE_PRIVATE) }
++
++    private var modelFile: File? = null
++    private var songUri: Uri? = null
++    private var threads = 2
++    private var gpu = true
++
++    @Volatile private var busy = false
++    @Volatile private var running = false
++    @Volatile private var cancelled = false
++
++    // Progress state, written by the worker thread and read by render().
++    @Volatile private var stageName = ""
++    @Volatile private var overall = 0f
++    @Volatile private var sepFrac = 0f
++    @Volatile private var sepStart = 0L
++    @Volatile private var t0 = 0L
++
++    private lateinit var modelTxt: TextView
++    private lateinit var modelTag: TextView
++    private lateinit var modelBar: ProgressBar
++    private lateinit var dlBtn: Button
++    private lateinit var pickModelBtn: Button
++    private lateinit var songTxt: TextView
++    private lateinit var pickSongBtn: Button
++    private lateinit var infoTxt: TextView
++    private lateinit var goBtn: Button
++    private lateinit var statusTxt: TextView
++    private lateinit var progCard: LinearLayout
++    private lateinit var pStage: TextView
++    private lateinit var pPct: TextView
++    private lateinit var pBar: ProgressBar
++    private lateinit var pElapsed: TextView
++    private lateinit var pEta: TextView
++    private lateinit var resCard: LinearLayout
++    private lateinit var resTime: TextView
++    private lateinit var stemsBox: LinearLayout
++
++    private val players = HashMap<String, MediaPlayer>()
++    private val playBtns = HashMap<String, Button>()
++    private val playBars = HashMap<String, ProgressBar>()
++
++    private val ticker = object : Runnable {
++        override fun run() {
++            if (running) {
++                render()
++                ui.postDelayed(this, 500)
++            }
++        }
++    }
++
++    private val playTicker = object : Runnable {
++        override fun run() {
++            var any = false
++            for ((name, mp) in players) {
++                if (mp.isPlaying) {
++                    any = true
++                    val d = mp.duration
++                    if (d > 0) playBars[name]?.progress = (mp.currentPosition.toLong() * 1000 / d).toInt()
++                }
++            }
++            if (any) ui.postDelayed(this, 200)
++        }
++    }
++
++    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
++
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++
++        val am = getSystemService(ACTIVITY_SERVICE) as ActivityManager
++        val mi = ActivityManager.MemoryInfo()
++        am.getMemoryInfo(mi)
++        val ramGb = mi.totalMem / 1e9
++        val defThreads = if (ramGb < 6) 1 else if (ramGb < 10) 2 else 3
++        threads = prefs.getInt("threads", defThreads).coerceIn(1, 3)
++        gpu = prefs.getBoolean("gpu", true)
++
++        val root = LinearLayout(this).apply {
++            orientation = LinearLayout.VERTICAL
++            setPadding(dp(16), dp(16), dp(16), dp(24))
++        }
++        val scroll = ScrollView(this).apply {
++            fitsSystemWindows = true
++            addView(root, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
++        }
++        setContentView(scroll)
++
++        root.addView(TextView(this).apply {
++            text = "Stem Split Test"
++            textSize = 20f
++            setTypeface(typeface, android.graphics.Typeface.BOLD)
++        })
++        root.addView(muted("Pisahkan lagu jadi 6 stem (Demucs htdemucs_6s)").apply {
++            setPadding(0, 0, 0, dp(12))
++        })
++
++        // 1. Model
++        val c1 = card("1. MODEL")
++        val mRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
++        modelTxt = TextView(this).apply { text = "Belum ada model" }
++        modelTag = muted("kosong")
++        mRow.addView(modelTxt, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
++        mRow.addView(modelTag)
++        c1.addView(mRow)
++        c1.addView(muted("htdemucs_6s · 55 MB"))
++        val mBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
++        dlBtn = Button(this).apply { text = "Unduh"; setOnClickListener { downloadModel() } }
++        pickModelBtn = Button(this).apply {
++            text = "Pilih file"
++            setOnClickListener { pick("*/*", REQ_MODEL) }
++        }
++        mBtns.addView(dlBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
++        mBtns.addView(pickModelBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
++        c1.addView(mBtns)
++        modelBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
++            max = 1000
++            visibility = View.GONE
++        }
++        c1.addView(modelBar, LinearLayout.LayoutParams(MATCH_PARENT, dp(10)))
++        root.addView(c1)
++
++        // 2. Song
++        val c2 = card("2. LAGU")
++        songTxt = muted("Belum dipilih")
++        c2.addView(songTxt)
++        pickSongBtn = Button(this).apply { text = "Pilih lagu"; setOnClickListener { pick("audio/*", REQ_SONG) } }
++        c2.addView(pickSongBtn)
++        root.addView(c2)
++
++        // Settings (kept across runs)
++        val c3 = card("PENGATURAN")
++        c3.addView(muted("Segmen paralel (RAM 4 GB = 1, 8 GB = 2, 12 GB = 3)"))
++        val rg = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
++        for (n in 1..3) rg.addView(RadioButton(this).apply { id = 100 + n; text = "$n  " })
++        rg.check(100 + threads)
++        rg.setOnCheckedChangeListener { _, id ->
++            threads = id - 100
++            prefs.edit().putInt("threads", threads).apply()
++        }
++        c3.addView(rg)
++        val sw = Switch(this).apply {
++            text = "Pakai GPU (Vulkan)"
++            isChecked = gpu
++            setOnCheckedChangeListener { _, on ->
++                gpu = on
++                prefs.edit().putBoolean("gpu", on).apply()
++                loadInfo(ramGb)
++            }
++        }
++        c3.addView(sw)
++        infoTxt = muted("Memeriksa engine…")
++        c3.addView(infoTxt)
++        root.addView(c3)
++
++        goBtn = Button(this).apply { text = "Pisahkan stem"; setOnClickListener { startSeparation() } }
++        root.addView(goBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
++        statusTxt = TextView(this).apply { visibility = View.GONE }
++        root.addView(statusTxt)
++
++        // Progress card
++        progCard = card("")
++        progCard.visibility = View.GONE
++        val pRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
++        pStage = TextView(this).apply { setTypeface(typeface, android.graphics.Typeface.BOLD) }
++        pPct = TextView(this)
++        pRow.addView(pStage, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
++        pRow.addView(pPct)
++        progCard.addView(pRow)
++        pBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000 }
++        progCard.addView(pBar, LinearLayout.LayoutParams(MATCH_PARENT, dp(14)).apply {
++            topMargin = dp(8); bottomMargin = dp(4)
++        })
++        val tRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
++        pElapsed = muted("Berlalu 0:00")
++        pEta = muted("Sisa: menghitung…").apply { gravity = Gravity.END }
++        tRow.addView(pElapsed, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
++        tRow.addView(pEta, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
++        progCard.addView(tRow)
++        progCard.addView(Button(this).apply {
++            text = "Batal"
++            setOnClickListener {
++                cancelled = true
++                try { NativeEngine.cancel() } catch (_: Throwable) {}
++            }
++        })
++        root.addView(progCard)
++
++        // Result card
++        resCard = card("")
++        resCard.visibility = View.GONE
++        val rRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
++        rRow.addView(TextView(this).apply {
++            text = "Hasil"
++            setTypeface(typeface, android.graphics.Typeface.BOLD)
++        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
++        resTime = muted("")
++        rRow.addView(resTime)
++        resCard.addView(rRow)
++        stemsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
++        resCard.addView(stemsBox)
++        root.addView(resCard)
++
++        val existing = File(File(filesDir, "model"), MODEL_NAME)
++        if (existing.isFile && existing.length() > 1_000_000) setModel(existing, "tersimpan")
++        loadInfo(ramGb)
++        refresh()
++    }
++
++    override fun onDestroy() {
++        super.onDestroy()
++        ui.removeCallbacksAndMessages(null)
++        stopAllPlayers()
++    }
++
++    // ---------- small UI helpers ----------
++
++    private fun muted(t: String) = TextView(this).apply {
++        text = t
++        textSize = 13f
++        setTextColor(0xFF888888.toInt())
++    }
++
++    private fun card(label: String): LinearLayout {
++        val l = LinearLayout(this).apply {
++            orientation = LinearLayout.VERTICAL
++            setPadding(dp(14), dp(12), dp(14), dp(14))
++            background = GradientDrawable().apply {
++                cornerRadius = dp(14).toFloat()
++                setStroke(dp(1), 0x44888888)
++                setColor(0x10888888)
++            }
++            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(12) }
++        }
++        if (label.isNotEmpty()) l.addView(muted(label).apply { textSize = 12f })
++        return l
++    }
++
++    private fun fmt(sec: Double): String {
++        val s = Math.round(sec).toInt().coerceAtLeast(0)
++        return "${s / 60}:${(s % 60).toString().padStart(2, '0')}"
++    }
++
++    private fun refresh() {
++        dlBtn.isEnabled = !busy
++        pickModelBtn.isEnabled = !busy
++        pickSongBtn.isEnabled = !busy
++        goBtn.isEnabled = !busy && modelFile != null && songUri != null
++    }
++
++    private fun setStatus(msg: String?) {
++        statusTxt.text = msg ?: ""
++        statusTxt.visibility = if (msg == null) View.GONE else View.VISIBLE
++    }
++
++    private fun loadInfo(ramGb: Double) {
++        val g = gpu
++        Thread {
++            val s = try {
++                NativeEngine.computeInfo(g)
++            } catch (e: Throwable) {
++                "Engine gagal dimuat: ${e.message}"
++            }
++            ui.post { infoTxt.text = "$s · RAM ${"%.1f".format(ramGb)} GB" }
++        }.start()
++    }
++
++    // ---------- model ----------
++
++    private fun setModel(f: File, note: String) {
++        modelFile = f
++        modelTxt.text = "${f.name} ($note)"
++        modelTag.text = "siap"
++        refresh()
++    }
++
++    private fun pick(type: String, req: Int) {
++        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(type)
++        startActivityForResult(i, req)
++    }
++
++    @Deprecated("Deprecated in Java")
++    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
++        super.onActivityResult(requestCode, resultCode, data)
++        val uri = data?.data
++        if (resultCode != RESULT_OK || uri == null) return
++        when (requestCode) {
++            REQ_MODEL -> importModel(uri)
++            REQ_SONG -> {
++                songUri = uri
++                songTxt.text = displayName(uri)
++                songTxt.setTextColor(modelTxt.textColors)
++                refresh()
++            }
++        }
++    }
++
++    private fun displayName(uri: Uri): String {
++        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
++            if (c.moveToFirst()) return c.getString(0)
++        }
++        return uri.lastPathSegment ?: "lagu"
++    }
++
++    private fun hex(md: MessageDigest) = md.digest().joinToString("") { "%02x".format(it) }
++
++    private fun importModel(uri: Uri) {
++        if (busy) return
++        busy = true
++        refresh()
++        modelTxt.text = "Menyalin model…"
++        Thread {
++            try {
++                val dir = File(filesDir, "model").apply { mkdirs() }
++                val part = File(dir, "model.part")
++                val dest = File(dir, MODEL_NAME)
++                val md = MessageDigest.getInstance("SHA-256")
++                contentResolver.openInputStream(uri)!!.use { ins ->
++                    FileOutputStream(part).use { os ->
++                        val buf = ByteArray(1 shl 16)
++                        while (true) {
++                            val n = ins.read(buf)
++                            if (n < 0) break
++                            os.write(buf, 0, n)
++                            md.update(buf, 0, n)
++                        }
++                    }
++                }
++                dest.delete()
++                if (!part.renameTo(dest)) throw IOException("Gagal menyimpan model")
++                val ok = hex(md) == MODEL_SHA
++                ui.post { setModel(dest, if (ok) "SHA-256 cocok" else "SHA-256 beda, tetap dicoba") }
++            } catch (e: Exception) {
++                ui.post { modelTxt.text = "Gagal: ${e.message}" }
++            } finally {
++                busy = false
++                ui.post { refresh() }
++            }
++        }.start()
++    }
++
++    private fun downloadModel() {
++        if (busy) return
++        busy = true
++        refresh()
++        modelBar.progress = 0
++        modelBar.visibility = View.VISIBLE
++        modelTxt.text = "Mengunduh… 0%"
++        Thread {
++            try {
++                val dir = File(filesDir, "model").apply { mkdirs() }
++                val part = File(dir, "model.part")
++                val dest = File(dir, MODEL_NAME)
++                val c = URL(MODEL_URL).openConnection() as HttpURLConnection
++                c.connectTimeout = 15000
++                c.readTimeout = 30000
++                c.instanceFollowRedirects = true
++                if (c.responseCode != 200) throw IOException("HTTP ${c.responseCode}")
++                val total = c.contentLengthLong
++                val md = MessageDigest.getInstance("SHA-256")
++                var done = 0L
++                var lastUi = 0L
++                c.inputStream.use { ins ->
++                    FileOutputStream(part).use { os ->
++                        val buf = ByteArray(1 shl 16)
++                        while (true) {
++                            val n = ins.read(buf)
++                            if (n < 0) break
++                            os.write(buf, 0, n)
++                            md.update(buf, 0, n)
++                            done += n
++                            val now = SystemClock.elapsedRealtime()
++                            if (total > 0 && now - lastUi > 200) {
++                                lastUi = now
++                                val f = done.toFloat() / total
++                                ui.post {
++                                    modelBar.progress = (f * 1000).toInt()
++                                    modelTxt.text = "Mengunduh… ${(f * 100).toInt()}%"
++                                }
++                            }
++                        }
++                    }
++                }
++                if (hex(md) != MODEL_SHA) {
++                    part.delete()
++                    throw IOException("SHA-256 tidak cocok, file dibuang")
++                }
++                dest.delete()
++                if (!part.renameTo(dest)) throw IOException("Gagal menyimpan model")
++                ui.post { setModel(dest, "SHA-256 cocok") }
++            } catch (e: Exception) {
++                ui.post { modelTxt.text = "Unduh gagal: ${e.message}" }
++            } finally {
++                busy = false
++                ui.post {
++                    modelBar.visibility = View.GONE
++                    refresh()
++                }
++            }
++        }.start()
++    }
++
++    // ---------- separation ----------
++
++    private fun render() {
++        val el = (SystemClock.elapsedRealtime() - t0) / 1000.0
++        val p = overall.coerceIn(0f, 1f)
++        pStage.text = stageName
++        pBar.progress = (p * 1000).toInt()
++        pPct.text = "${(p * 100).toInt()}%"
++        pElapsed.text = "Berlalu ${fmt(el)}"
++        val f = sepFrac
++        pEta.text = if (f >= 0.05f && sepStart > 0) {
++            val s = (SystemClock.elapsedRealtime() - sepStart) / 1000.0
++            "Sisa ± ${fmt(s * (1 - f) / f)}"
++        } else {
++            "Sisa: menghitung…"
++        }
++    }
++
++    private fun report(o: Float, stage: String) {
++        overall = o
++        stageName = stage
++        ui.post { render() }
++    }
++
++    private fun startSeparation() {
++        val model = modelFile ?: return
++        val uri = songUri ?: return
++        if (busy) return
++        busy = true
++        running = true
++        cancelled = false
++        stopAllPlayers()
++        setStatus(null)
++        resCard.visibility = View.GONE
++        progCard.visibility = View.VISIBLE
++        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++        t0 = SystemClock.elapsedRealtime()
++        sepStart = 0L
++        sepFrac = 0f
++        overall = 0f
++        stageName = "Memuat model…"
++        render()
++        refresh()
++        ui.postDelayed(ticker, 500)
++
++        val useThreads = threads
++        val useGpu = gpu
++        Thread {
++            val raw = File(cacheDir, "raw.f32")
++            val prepared = File(cacheDir, "prepared.f32")
++            val outDir = File(filesDir, "out").apply { mkdirs() }
++            try {
++                NativeEngine.loadModel(model.path)
++
++                report(0f, "Mendekode audio")
++                val dec = AudioDecoder.decodeToRawFloat(
++                    this, uri, raw,
++                    { f -> report(f * 0.05f, "Mendekode audio") },
++                    { cancelled },
++                )
++
++                report(0.05f, "Menyiapkan audio")
++                NativeEngine.prepareInput(
++                    raw.path, dec.sampleRate, dec.channels, prepared.path,
++                    NativeEngine.ProgressListener { f, _ ->
++                        report(0.05f + f * 0.03f, "Menyiapkan audio")
++                        !cancelled
++                    },
++                )
++                raw.delete()
++
++                sepStart = SystemClock.elapsedRealtime()
++                report(0.08f, "Memisahkan stem")
++                NativeEngine.separate(
++                    prepared.path, outDir.path,
++                    threads = useThreads, gpu = useGpu,
++                    listener = NativeEngine.ProgressListener { f, _ ->
++                        sepFrac = f
++                        report(0.08f + f * 0.92f, "Memisahkan stem")
++                        !cancelled
++                    },
++                )
++                val secs = (SystemClock.elapsedRealtime() - t0) / 1000.0
++                val mode = (if (useGpu) "GPU" else "CPU") + ", $useThreads segmen"
++                ui.post { showResults(outDir, "Selesai ${fmt(secs)} · $mode") }
++            } catch (e: CancellationException) {
++                ui.post { setStatus("Dibatalkan.") }
++            } catch (e: Throwable) {
++                ui.post { setStatus("Gagal: ${e.message ?: e.javaClass.simpleName}") }
++            } finally {
++                raw.delete()
++                prepared.delete()
++                running = false
++                busy = false
++                ui.post {
++                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
++                    progCard.visibility = View.GONE
++                    refresh()
++                }
++            }
++        }.start()
++    }
++
++    // ---------- results and playback ----------
++
++    private fun showResults(outDir: File, summary: String) {
++        resTime.text = summary
++        stemsBox.removeAllViews()
++        playBtns.clear()
++        playBars.clear()
++        for (name in NativeEngine.SOURCES) {
++            val f = File(outDir, "$name.wav")
++            if (!f.isFile) continue
++            val row = LinearLayout(this).apply {
++                orientation = LinearLayout.HORIZONTAL
++                gravity = Gravity.CENTER_VERTICAL
++                setPadding(0, dp(6), 0, dp(6))
++            }
++            val btn = Button(this).apply {
++                text = "▶"
++                setOnClickListener { toggle(name, f) }
++            }
++            val mid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
++            mid.addView(TextView(this).apply { text = name.replaceFirstChar { it.uppercase() } })
++            val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000 }
++            mid.addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, dp(8)))
++            row.addView(btn, LinearLayout.LayoutParams(dp(64), WRAP_CONTENT))
++            row.addView(mid, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(8) })
++            row.addView(muted("%.1f MB".format(f.length() / 1e6)).apply { setPadding(dp(8), 0, 0, 0) })
++            stemsBox.addView(row)
++            playBtns[name] = btn
++            playBars[name] = bar
++        }
++        resCard.visibility = View.VISIBLE
++    }
++
++    private fun toggle(name: String, file: File) {
++        val btn = playBtns[name] ?: return
++        var mp = players[name]
++        if (mp == null) {
++            mp = MediaPlayer()
++            try {
++                mp.setDataSource(file.path)
++                mp.prepare()
++            } catch (e: Exception) {
++                mp.release()
++                Toast.makeText(this, "Gagal memutar: ${e.message}", Toast.LENGTH_SHORT).show()
++                return
++            }
++            mp.setOnCompletionListener {
++                it.seekTo(0)
++                btn.text = "▶"
++                playBars[name]?.progress = 0
++            }
++            players[name] = mp
++        }
++        if (mp.isPlaying) {
++            mp.pause()
++            btn.text = "▶"
++        } else {
++            mp.start()
++            btn.text = "⏸"
++            ui.removeCallbacks(playTicker)
++            ui.post(playTicker)
++        }
++    }
++
++    private fun stopAllPlayers() {
++        ui.removeCallbacks(playTicker)
++        for (mp in players.values) {
++            try { mp.release() } catch (_: Exception) {}
++        }
++        players.clear()
++    }
++}
+diff --git a/app-test/app/src/main/kotlin/com/androidemucs/stemtest/NativeEngine.kt b/app-test/app/src/main/kotlin/com/androidemucs/stemtest/NativeEngine.kt
+new file mode 100644
+index 0000000..bafcb6c
+--- /dev/null
++++ b/app-test/app/src/main/kotlin/com/androidemucs/stemtest/NativeEngine.kt
+@@ -0,0 +1,92 @@
++package com.androidemucs.stemtest
++
++/**
++ * Demucs music source separation on the phone (htdemucs_6s: drums, bass,
++ * other, vocals, guitar, piano), on every CPU core and the GPU.
++ *
++ * Copy this file into your app and build the engine with SDENGINE_JNI=ON.
++ * If you change the package or class name, set SDENGINE_JNI_CLASS to match
++ * (e.g. "com/example/audio/NativeEngine").
++ *
++ * Typical use, on a background thread:
++ *   NativeEngine.loadModel(weights)              // 5c90dfd2.safetensors
++ *   NativeEngine.prepareInput(rawF32, 48000, 2, prepared) { f, _ -> true }
++ *   val rms = NativeEngine.separate(prepared, outDir, threads = 2) { f, stage -> !cancelled }
++ *   // outDir/drums.wav, bass.wav, other.wav, vocals.wav, guitar.wav, piano.wav
++ */
++object NativeEngine {
++    /** Progress from the engine. Return false to ask it to stop. */
++    fun interface ProgressListener {
++        fun onProgress(fraction: Float, stage: String): Boolean
++    }
++
++    init {
++        System.loadLibrary("sdengine_jni")
++    }
++
++    /** The six sources, in the order the model produces them. */
++    val SOURCES: List<String> = listOf("drums", "bass", "other", "vocals", "guitar", "piano")
++
++    @JvmStatic private external fun nativeLoadModel(path: String): String
++    @JvmStatic private external fun nativePrepareInput(
++        raw: String, sampleRate: Int, channels: Int, out: String, listener: ProgressListener?,
++    ): String
++    @JvmStatic private external fun nativeAnalyze(path: String): DoubleArray
++    @JvmStatic private external fun nativeSeparate(
++        prepared: String, outDir: String, write: BooleanArray, threads: Int, computeThreads: Int,
++        gpu: Boolean, listener: ProgressListener?,
++    ): DoubleArray
++    @JvmStatic private external fun nativeComputeInfo(computeThreads: Int, gpu: Boolean): String
++    @JvmStatic private external fun nativeCancel()
++
++    /**
++     * Loads the weights once (no-op when the same file is already loaded):
++     * the .safetensors file Demucs publishes, or a demucs.cpp ggml file.
++     * Throws IllegalStateException with a readable message on failure.
++     */
++    @Synchronized
++    fun loadModel(path: String) {
++        val err = nativeLoadModel(path)
++        if (err.isNotEmpty()) throw IllegalStateException(err)
++    }
++
++    /**
++     * Raw interleaved float32 PCM at any rate and channel count -> the
++     * engine's input: interleaved stereo float32 at 44.1 kHz.
++     * Throws CancellationException when cancelled.
++     */
++    fun prepareInput(raw: String, sampleRate: Int, channels: Int, out: String, listener: ProgressListener? = null) {
++        val err = nativePrepareInput(raw, sampleRate, channels, out, listener)
++        if (err.isNotEmpty()) throw IllegalStateException(err)
++    }
++
++    data class InputStats(val durationSec: Double, val peakDb: Double?, val lufs: Double?)
++
++    /** Length, sample peak (dBFS) and BS.1770 loudness (LUFS) of a prepared input. */
++    fun analyze(prepared: String): InputStats {
++        val v = nativeAnalyze(prepared)
++        return InputStats(v[0], v[1].takeUnless { it.isNaN() }, v[2].takeUnless { it.isNaN() })
++    }
++
++    /**
++     * Writes <outDir>/<source>.wav (16-bit stereo, 44.1 kHz) for each
++     * selected source and returns each one's RMS, in [SOURCES] order.
++     * [threads] segments run at once (each needs about 0.6 GB); the maths
++     * inside them uses [computeThreads] cores (0 = all) and the GPU when
++     * [gpu] is on. Throws CancellationException when cancelled,
++     * RuntimeException on failure.
++     */
++    fun separate(
++        prepared: String, outDir: String, selected: Set<String> = SOURCES.toSet(), threads: Int = 2,
++        computeThreads: Int = 0, gpu: Boolean = true, listener: ProgressListener? = null,
++    ): DoubleArray {
++        val write = BooleanArray(SOURCES.size) { SOURCES[it] in selected }
++        return nativeSeparate(prepared, outDir, write, threads, computeThreads, gpu, listener)
++    }
++
++    /** What separation runs on, e.g. "8 cores, GPU: Adreno (TM) 750 (Vulkan 1.3)", or why the GPU is not used. */
++    fun computeInfo(gpu: Boolean = true, computeThreads: Int = 0): String = nativeComputeInfo(computeThreads, gpu)
++
++    /** Asks a running prepareInput() or separate() to stop. */
++    fun cancel() = nativeCancel()
++}
+diff --git a/app-test/build.gradle.kts b/app-test/build.gradle.kts
+new file mode 100644
+index 0000000..c7ad754
+--- /dev/null
++++ b/app-test/build.gradle.kts
+@@ -0,0 +1,4 @@
++plugins {
++    id("com.android.application") version "8.7.3" apply false
++    id("org.jetbrains.kotlin.android") version "2.0.21" apply false
++}
+diff --git a/app-test/gradle.properties b/app-test/gradle.properties
+new file mode 100644
+index 0000000..61c5fe9
+--- /dev/null
++++ b/app-test/gradle.properties
+@@ -0,0 +1,2 @@
++org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
++android.nonTransitiveRClass=true
+diff --git a/app-test/settings.gradle.kts b/app-test/settings.gradle.kts
+new file mode 100644
+index 0000000..9417f8f
+--- /dev/null
++++ b/app-test/settings.gradle.kts
+@@ -0,0 +1,16 @@
++pluginManagement {
++    repositories {
++        google()
++        mavenCentral()
++        gradlePluginPortal()
++    }
++}
++dependencyResolutionManagement {
++    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
++    repositories {
++        google()
++        mavenCentral()
++    }
++}
++rootProject.name = "stemtest"
++include(":app")
