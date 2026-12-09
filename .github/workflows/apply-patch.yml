@@ -1,0 +1,39 @@
+name: Apply patch
+
+on:
+  workflow_dispatch:
+    inputs:
+      patch_file:
+        description: "Patch file name (in the repo root)"
+        required: true
+        default: "stem-test-app.patch"
+      commit_message:
+        description: "Commit message"
+        required: true
+        default: "Add Stem Test app (app-test) for trying the engine"
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply the patch
+        env:
+          PATCH: ${{ inputs.patch_file }}
+        run: |
+          test -f "$PATCH" || { echo "Patch file '$PATCH' not found in the repo root"; exit 1; }
+          git apply --check --whitespace=nowarn "$PATCH"
+          git apply --whitespace=nowarn "$PATCH"
+          git rm -q -f "$PATCH"
+      - name: Commit and push
+        env:
+          MSG: ${{ inputs.commit_message }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "$MSG"
+          git push
