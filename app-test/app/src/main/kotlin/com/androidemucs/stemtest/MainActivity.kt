@@ -755,8 +755,29 @@ class MainActivity : Activity() {
                 dbg.mark("Simpan cache")
 
                 report(0.99f, "Menyiapkan pemutar")
-                val (entry, files) = loadForPlayback(id) { n, total ->
-                    report(0.99f, "Menyiapkan stem $n/$total")
+                val (entry, files) = if (bitrate == 0) {
+                    loadForPlayback(id) { n, total ->
+                        report(0.99f, "Menyiapkan stem $n/$total")
+                    }
+                } else {
+                    // The engine's WAVs are still here: play them directly instead
+                    // of decoding the AAC we just wrote (that took ~16 s per stem).
+                    val e = cache.list().firstOrNull { it.id == id }
+                        ?: throw IllegalStateException("Lagu tidak ada di cache")
+                    val playDir = File(cacheDir, "play").apply {
+                        deleteRecursively()
+                        mkdirs()
+                    }
+                    val fs = stemNames.map { n ->
+                        val src = File(outDir, "$n.wav")
+                        val dst = File(playDir, "$n.wav")
+                        if (!src.renameTo(dst)) {
+                            src.copyTo(dst, overwrite = true)
+                            src.delete()
+                        }
+                        dst
+                    }
+                    Pair(e, fs)
                 }
                 cache.touch(id)
                 dbg.mark("Siapkan pemutar")

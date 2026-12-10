@@ -56,15 +56,21 @@ object StemCodec {
             muxer = mx
             var track = -1
             val info = MediaCodec.BufferInfo()
-            val buf = ByteArray(8192)
+            val buf = ByteArray(65536)
             var inputDone = false
             var outputDone = false
             var framesFed = 0L
             while (!outputDone) {
                 if (cancelled()) throw CancellationException("cancelled")
+                // Feed one input without waiting, then take every output that is
+                // ready. Wait (5 ms) only when neither side moved: the old loop
+                // took one output per input and waited 10 ms each time the
+                // encoder's queue was full, so encoding ran at only ~2x real time.
+                var moved = false
                 if (!inputDone) {
-                    val ii = c.dequeueInputBuffer(10_000)
+                    val ii = c.dequeueInputBuffer(0)
                     if (ii >= 0) {
+                        moved = true
                         val ib = c.getInputBuffer(ii)!!
                         ib.clear()
                         val want = min(ib.remaining(), buf.size) / 4 * 4
@@ -80,21 +86,25 @@ object StemCodec {
                         }
                     }
                 }
-                val oi = c.dequeueOutputBuffer(info, 10_000)
-                if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    track = mx.addTrack(c.outputFormat)
-                    mx.start()
-                    muxStarted = true
-                } else if (oi >= 0) {
-                    val ob = c.getOutputBuffer(oi)!!
-                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) info.size = 0
-                    if (info.size > 0 && muxStarted) {
-                        ob.position(info.offset)
-                        ob.limit(info.offset + info.size)
-                        mx.writeSampleData(track, ob, info)
+                while (!outputDone) {
+                    val oi = c.dequeueOutputBuffer(info, if (moved) 0L else 5_000L)
+                    if (oi == MediaCodec.INFO_TRY_AGAIN_LATER) break
+                    moved = true
+                    if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        track = mx.addTrack(c.outputFormat)
+                        mx.start()
+                        muxStarted = true
+                    } else if (oi >= 0) {
+                        val ob = c.getOutputBuffer(oi)!!
+                        if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) info.size = 0
+                        if (info.size > 0 && muxStarted) {
+                            ob.position(info.offset)
+                            ob.limit(info.offset + info.size)
+                            mx.writeSampleData(track, ob, info)
+                        }
+                        c.releaseOutputBuffer(oi, false)
+                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
                     }
-                    c.releaseOutputBuffer(oi, false)
-                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
                 }
             }
         } finally {
@@ -139,11 +149,16 @@ object StemCodec {
             var dataBytes = 0L
             BufferedOutputStream(FileOutputStream(out), 1 shl 16).use { os ->
                 os.write(wavHeader(0, rate, channels))
+                var bb = ByteBuffer.allocate(0).order(ByteOrder.LITTLE_ENDIAN)
+                var arr = ByteArray(0)
                 while (!outputDone) {
                     if (cancelled()) throw CancellationException("cancelled")
+                    // Same pattern as encodeAac: never wait while work is ready.
+                    var moved = false
                     if (!inputDone) {
-                        val ii = c.dequeueInputBuffer(10_000)
+                        val ii = c.dequeueInputBuffer(0)
                         if (ii >= 0) {
+                            moved = true
                             val ib = c.getInputBuffer(ii)!!
                             val n = ex.readSampleData(ib, 0)
                             if (n < 0) {
@@ -155,38 +170,43 @@ object StemCodec {
                             }
                         }
                     }
-                    val oi = c.dequeueOutputBuffer(info, 10_000)
-                    if (oi >= 0) {
-                        if (info.size > 0) {
-                            val ob = c.getOutputBuffer(oi)!!
-                            ob.position(info.offset)
-                            ob.limit(info.offset + info.size)
-                            ob.order(ByteOrder.LITTLE_ENDIAN)
-                            if (isFloat) {
-                                val fb = ob.asFloatBuffer()
-                                val n = fb.remaining()
-                                val bb = ByteBuffer.allocate(n * 2).order(ByteOrder.LITTLE_ENDIAN)
-                                for (k in 0 until n) {
-                                    val v = (fb.get() * 32768f).coerceIn(-32768f, 32767f)
-                                    bb.putShort(v.toInt().toShort())
+                    while (!outputDone) {
+                        val oi = c.dequeueOutputBuffer(info, if (moved) 0L else 5_000L)
+                        if (oi == MediaCodec.INFO_TRY_AGAIN_LATER) break
+                        moved = true
+                        if (oi >= 0) {
+                            if (info.size > 0) {
+                                val ob = c.getOutputBuffer(oi)!!
+                                ob.position(info.offset)
+                                ob.limit(info.offset + info.size)
+                                ob.order(ByteOrder.LITTLE_ENDIAN)
+                                if (isFloat) {
+                                    val fb = ob.asFloatBuffer()
+                                    val n = fb.remaining()
+                                    if (bb.capacity() < n * 2) bb = ByteBuffer.allocate(n * 2).order(ByteOrder.LITTLE_ENDIAN)
+                                    bb.clear()
+                                    for (k in 0 until n) {
+                                        val v = (fb.get() * 32768f).coerceIn(-32768f, 32767f)
+                                        bb.putShort(v.toInt().toShort())
+                                    }
+                                    os.write(bb.array(), 0, n * 2)
+                                    dataBytes += n * 2L
+                                } else {
+                                    if (arr.size < info.size) arr = ByteArray(info.size)
+                                    ob.get(arr, 0, info.size)
+                                    os.write(arr, 0, info.size)
+                                    dataBytes += info.size
                                 }
-                                os.write(bb.array(), 0, n * 2)
-                                dataBytes += n * 2L
-                            } else {
-                                val arr = ByteArray(info.size)
-                                ob.get(arr)
-                                os.write(arr)
-                                dataBytes += info.size
                             }
+                            c.releaseOutputBuffer(oi, false)
+                            if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
+                        } else if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                            val nf = c.outputFormat
+                            rate = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                            channels = nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                            isFloat = nf.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
+                                nf.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT
                         }
-                        c.releaseOutputBuffer(oi, false)
-                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
-                    } else if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        val nf = c.outputFormat
-                        rate = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                        channels = nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                        isFloat = nf.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
-                            nf.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT
                     }
                 }
             }

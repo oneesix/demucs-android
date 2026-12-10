@@ -60,11 +60,15 @@ object AudioDecoder {
             var conv = ByteBuffer.allocate(0).order(ByteOrder.LITTLE_ENDIAN)
 
             BufferedOutputStream(FileOutputStream(out), 1 shl 16).use { os ->
+                var arr = ByteArray(0)
                 while (!outputDone) {
                     if (cancelled()) throw CancellationException("cancelled")
+                    // Never wait while work is ready; wait 5 ms only when stuck.
+                    var moved = false
                     if (!inputDone) {
-                        val ii = c.dequeueInputBuffer(10_000)
+                        val ii = c.dequeueInputBuffer(0)
                         if (ii >= 0) {
+                            moved = true
                             val buf = c.getInputBuffer(ii)!!
                             val n = extractor.readSampleData(buf, 0)
                             if (n < 0) {
@@ -76,43 +80,47 @@ object AudioDecoder {
                             }
                         }
                     }
-                    val oi = c.dequeueOutputBuffer(info, 10_000)
-                    if (oi >= 0) {
-                        if (info.size > 0) {
-                            val ob = c.getOutputBuffer(oi)!!
-                            ob.position(info.offset)
-                            ob.limit(info.offset + info.size)
-                            ob.order(ByteOrder.LITTLE_ENDIAN)
-                            if (isFloat) {
-                                val arr = ByteArray(info.size)
-                                ob.get(arr)
-                                os.write(arr)
-                                frames += info.size / (4L * channels)
-                            } else {
-                                val sb = ob.asShortBuffer()
-                                val n = sb.remaining()
-                                if (conv.capacity() < n * 4) conv = ByteBuffer.allocate(n * 4).order(ByteOrder.LITTLE_ENDIAN)
-                                conv.clear()
-                                for (k in 0 until n) conv.putFloat(sb.get() / 32768f)
-                                os.write(conv.array(), 0, n * 4)
-                                frames += n / channels
+                    while (!outputDone) {
+                        val oi = c.dequeueOutputBuffer(info, if (moved) 0L else 5_000L)
+                        if (oi == MediaCodec.INFO_TRY_AGAIN_LATER) break
+                        moved = true
+                        if (oi >= 0) {
+                            if (info.size > 0) {
+                                val ob = c.getOutputBuffer(oi)!!
+                                ob.position(info.offset)
+                                ob.limit(info.offset + info.size)
+                                ob.order(ByteOrder.LITTLE_ENDIAN)
+                                if (isFloat) {
+                                    if (arr.size < info.size) arr = ByteArray(info.size)
+                                    ob.get(arr, 0, info.size)
+                                    os.write(arr, 0, info.size)
+                                    frames += info.size / (4L * channels)
+                                } else {
+                                    val sb = ob.asShortBuffer()
+                                    val n = sb.remaining()
+                                    if (conv.capacity() < n * 4) conv = ByteBuffer.allocate(n * 4).order(ByteOrder.LITTLE_ENDIAN)
+                                    conv.clear()
+                                    for (k in 0 until n) conv.putFloat(sb.get() / 32768f)
+                                    os.write(conv.array(), 0, n * 4)
+                                    frames += n / channels
+                                }
                             }
-                        }
-                        if (durationUs > 0) {
-                            val pct = (info.presentationTimeUs * 100 / durationUs).toInt().coerceIn(0, 100)
-                            if (pct != lastReport) {
-                                lastReport = pct
-                                onProgress(pct / 100f)
+                            if (durationUs > 0) {
+                                val pct = (info.presentationTimeUs * 100 / durationUs).toInt().coerceIn(0, 100)
+                                if (pct != lastReport) {
+                                    lastReport = pct
+                                    onProgress(pct / 100f)
+                                }
                             }
+                            c.releaseOutputBuffer(oi, false)
+                            if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
+                        } else if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                            val nf = c.outputFormat
+                            rate = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                            channels = nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                            isFloat = nf.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
+                                nf.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT
                         }
-                        c.releaseOutputBuffer(oi, false)
-                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
-                    } else if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        val nf = c.outputFormat
-                        rate = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                        channels = nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                        isFloat = nf.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
-                            nf.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT
                     }
                 }
             }
