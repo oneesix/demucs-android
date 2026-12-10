@@ -1,0 +1,88 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0a3dfdb..6371622 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -54,6 +54,12 @@ function(sdengine_library name)
+     -fexceptions -frtti -fvisibility=hidden -fvisibility-inlines-hidden
+     -Wno-unused-parameter -Wno-sign-compare)
+   target_compile_definitions(${name} PUBLIC NDEBUG EIGEN_NO_DEBUG)
++  if(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a")
++    # Instruction scheduling for the Cortex-A715 big cores of the MediaTek
++    # Dimensity 8300 (-Ultra). -mtune adds no new instructions, so the
++    # library still runs on every arm64 phone.
++    target_compile_options(${name} PRIVATE -mtune=cortex-a715)
++  endif()
+   if(ARG_PROFILE)
+     target_compile_definitions(${name} PUBLIC SD_PROFILE)
+   endif()
+diff --git a/src/compute/gemm.cpp b/src/compute/gemm.cpp
+index 23011a0..e855a28 100644
+--- a/src/compute/gemm.cpp
++++ b/src/compute/gemm.cpp
+@@ -14,6 +14,8 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cstddef>
++#include <mutex>
+ 
+ namespace sdgemm
+ {
+@@ -97,6 +99,23 @@ bool gpu_gemm(bool ta, bool tb, int M, int N, int K, float alpha, const float *A
+ 
+ void set_gpu_min_macs(double macs) { g_gpuMinMacs.store(macs); }
+ 
++void tune_for_cpu()
++{
++#if defined(__aarch64__)
++    static std::once_flag once;
++    std::call_once(once, [] {
++        // Cortex-A715 (Dimensity 8300 big cores): 64 KB L1D, 512 KB L2;
++        // Cortex-A510: 32 KB L1D; 4 MB L3 shared by all eight. 32 KB / 512 KB
++        // fits both kinds of core, and 1 MB is a fair share of the L3 when
++        // several cores multiply at once. Values are only ever raised.
++        const std::ptrdiff_t l1 = std::max<std::ptrdiff_t>(Eigen::l1CacheSize(), 32 * 1024);
++        const std::ptrdiff_t l2 = std::max<std::ptrdiff_t>(Eigen::l2CacheSize(), 512 * 1024);
++        const std::ptrdiff_t l3 = std::max<std::ptrdiff_t>(Eigen::l3CacheSize(), 1024 * 1024);
++        Eigen::setCpuCacheSizes(l1, l2, l3);
++    });
++#endif
++}
++
+ void gemm_cpu(bool ta, bool tb, int M, int N, int K, float alpha, const float *A, int lda, const float *B, int ldb,
+               float beta, float *C, int ldc)
+ {
+diff --git a/src/compute/gemm.hpp b/src/compute/gemm.hpp
+index 96ddd4d..e1dc7fe 100644
+--- a/src/compute/gemm.hpp
++++ b/src/compute/gemm.hpp
+@@ -25,4 +25,9 @@ void gemm_cpu(bool transA, bool transB, int M, int N, int K, float alpha,
+ 
+ // Products smaller than this many multiply-adds stay on the CPU.
+ void set_gpu_min_macs(double macs);
++
++// Tells Eigen the real cache sizes of current phone cores (Eigen cannot
++// read them on ARM and falls back to a 16 KB L1). Call once before any
++// worker thread starts; later calls do nothing.
++void tune_for_cpu();
+ } // namespace sdgemm
+diff --git a/src/engine.cpp b/src/engine.cpp
+index 314fc98..da4c19f 100644
+--- a/src/engine.cpp
++++ b/src/engine.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "dsp.hpp"
+ #include "model.hpp"
++#include "gemm.hpp"
+ #include "gpu.hpp"
+ #include "safetensors.hpp"
+ #include "pool.hpp"
+@@ -585,6 +586,7 @@ SeparateResult separate(const std::string &preparedPath,
+     // and the GPU when it is on.
+     sdpool::set_threads(opts.computeThreads);
+     sdgpu::set_enabled(opts.gpu);
++    sdgemm::tune_for_cpu(); // before the workers start
+ 
+     // Demucs' transition weight: a triangle over the segment.
+     std::vector<float> weight(SEG, 0.0f);
