@@ -27,11 +27,28 @@ android {
         }
     }
 
+    // A fixed key kept in the repo. CI makes a new debug key on every run,
+    // so each APK had a different signature and Android refused to update
+    // ("package conflicts with an existing package"). With one fixed key,
+    // every new APK installs over the previous one.
+    // Test app only: anyone with this repo can sign with this key.
+    signingConfigs {
+        create("stemtest") {
+            storeFile = file("stemtest.keystore")
+            storeType = "pkcs12"
+            storePassword = "stemtest"
+            keyAlias = "stemtest"
+            keyPassword = "stemtest"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Signed with the debug key so the APK installs directly.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("stemtest")
+        }
+        debug {
+            signingConfig = signingConfigs.getByName("stemtest")
         }
     }
 
