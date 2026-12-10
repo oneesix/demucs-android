@@ -312,7 +312,10 @@ class MainActivity : Activity() {
 
         goBtn = Button(this).apply { text = "Pisahkan stem"; setOnClickListener { startSeparation() } }
         root.addView(goBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
-        statusTxt = TextView(this).apply { visibility = View.GONE }
+        statusTxt = TextView(this).apply {
+            visibility = View.GONE
+            setTextIsSelectable(true) // long-press to copy the debug report
+        }
         root.addView(statusTxt)
 
         // Progress card
@@ -672,6 +675,7 @@ class MainActivity : Activity() {
         val bitrate = QUALITIES[useQuality].bitrate
         val title = songName.substringBeforeLast('.', songName)
         val quotaBytes = quotaGb * 1_000_000_000L
+        val dbg = RenderDebug(this)
         Thread {
             val raw = File(cacheDir, "raw.f32")
             val prepared = File(cacheDir, "prepared.f32")
@@ -679,6 +683,7 @@ class MainActivity : Activity() {
             val tmp = cache.tmpDir(id)
             try {
                 NativeEngine.loadModel(model.path)
+                dbg.mark("Muat model")
                 val got = NativeEngine.modelSources()
                 if (got != useStems) throw IllegalStateException(
                     "File model $useStems stem ternyata model $got stem. Impor file yang benar."
@@ -692,6 +697,7 @@ class MainActivity : Activity() {
                     { f -> report(f * 0.05f, "Mendekode audio") },
                     { cancelled },
                 )
+                dbg.mark("Dekode audio")
 
                 report(0.05f, "Menyiapkan audio")
                 NativeEngine.prepareInput(
@@ -702,8 +708,10 @@ class MainActivity : Activity() {
                     },
                 )
                 raw.delete()
+                dbg.mark("Siapkan audio")
 
                 sepStart = SystemClock.elapsedRealtime()
+                dbg.separationStarted()
                 report(0.08f, "Memisahkan stem")
                 NativeEngine.separate(
                     prepared.path, outDir.path,
@@ -711,11 +719,13 @@ class MainActivity : Activity() {
                     threads = useThreads, gpu = useGpu,
                     listener = NativeEngine.ProgressListener { f, _ ->
                         sepFrac = f
+                        dbg.onProgress(f, 0.08f + f * 0.82f)
                         report(0.08f + f * 0.82f, "Memisahkan stem")
                         !cancelled
                     },
                 )
                 val sepSecs = (SystemClock.elapsedRealtime() - t0) / 1000.0
+                dbg.mark("Pisah stem")
 
                 // Keep the result in the cache, as AAC or as the WAV files themselves.
                 val tc = SystemClock.elapsedRealtime()
@@ -737,20 +747,30 @@ class MainActivity : Activity() {
                     compress(stemNames, outDir, tmp, bitrate)
                 }
                 val compSecs = (SystemClock.elapsedRealtime() - tc) / 1000.0
+                dbg.mark(if (bitrate == 0) "Pindah WAV" else "Kompres AAC")
                 cache.writeMeta(tmp, title, useQuality, useStems, sepSecs, dec.seconds)
                 cache.dir(id).deleteRecursively()
                 if (!tmp.renameTo(cache.dir(id))) throw IOException("Gagal menyimpan ke cache")
                 cache.evict(quotaBytes, id)
+                dbg.mark("Simpan cache")
 
                 report(0.99f, "Menyiapkan pemutar")
                 val (entry, files) = loadForPlayback(id) { n, total ->
                     report(0.99f, "Menyiapkan stem $n/$total")
                 }
                 cache.touch(id)
+                dbg.mark("Siapkan pemutar")
                 val mode = (if (useGpu) "GPU" else "CPU") + ", $useThreads segmen, $useStems stem"
                 val info = "Proses ${fmt(sepSecs)} · simpan ${fmt(compSecs)} · $mode · " +
                     "${QUALITIES[useQuality].tag}, ${fmtMb(entry.bytes)}"
-                ui.post { showPlayer(entry, files, info) }
+                val debug = dbg.report(
+                    "Lagu ${fmt(dec.seconds)} · $mode · ${QUALITIES[useQuality].tag}",
+                    dec.seconds, "Pisah stem",
+                )
+                ui.post {
+                    setStatus(debug) // a player error from showPlayer replaces it
+                    showPlayer(entry, files, info)
+                }
             } catch (e: CancellationException) {
                 ui.post { setStatus("Dibatalkan.") }
             } catch (e: Throwable) {
