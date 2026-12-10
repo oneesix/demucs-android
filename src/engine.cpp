@@ -576,7 +576,8 @@ SeparateResult separate(const std::string &preparedPath,
         refStd = 1.0f;
 
     const int SEG = static_cast<int>(demucscpp::SEGMENT_LEN_SECS * demucscpp::SUPPORTED_SAMPLE_RATE);
-    const long STRIDE = static_cast<long>((1 - demucscpp::OVERLAP) * SEG);
+    const float overlap = std::min(0.5f, std::max(0.0f, opts.overlap));
+    const long STRIDE = std::max(1L, static_cast<long>((1 - overlap) * SEG));
 
     // Demucs' "shift" (shifts=1): the track is padded with up to 0.5 s of
     // silence in front, so the segment grid does not start on the first
@@ -593,8 +594,9 @@ SeparateResult separate(const std::string &preparedPath,
     };
     const int numSegs = static_cast<int>((NS + STRIDE - 1) / STRIDE);
     const int threads = std::max(1, std::min(opts.threads, numSegs));
-    // The maths inside the segments uses every core (or computeThreads),
-    // and the GPU when it is on.
+    // The maths inside the segments uses every core (or computeThreads, or
+    // only the fast ones), and the GPU when it is on.
+    sdpool::set_big_cores_only(opts.bigCoresOnly);
     sdpool::set_threads(opts.computeThreads);
     sdgpu::set_enabled(opts.gpu);
     sdgemm::tune_for_cpu(); // before the workers start
@@ -685,6 +687,7 @@ SeparateResult separate(const std::string &preparedPath,
     };
 
     auto worker = [&]() {
+        sdpool::pin_caller(); // fast cores only, when that is on
         try
         {
             demucscpp::demucs_segment_buffers buffers(2, SEG, nsrc);

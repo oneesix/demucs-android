@@ -89,6 +89,8 @@ class MainActivity : Activity() {
     private var songUri: Uri? = null
     private var threads = 2
     private var gpu = true
+    private var overlapPct = 25 // 25 (Demucs default), 12 or 5
+    private var bigCores = false
 
     @Volatile private var busy = false
     @Volatile private var running = false
@@ -199,6 +201,8 @@ class MainActivity : Activity() {
         val defThreads = if (ramGb < 6) 1 else if (ramGb < 10) 2 else 3
         threads = prefs.getInt("threads", defThreads).coerceIn(1, 3)
         gpu = prefs.getBoolean("gpu", true)
+        overlapPct = prefs.getInt("overlap", 25).let { if (it == 12 || it == 5) it else 25 }
+        bigCores = prefs.getBoolean("bigCores", false)
         stems = if (prefs.getInt("stems", 6) == 4) 4 else 6
         cache = StemCache(this)
         quality = prefs.getInt("quality", 1).coerceIn(0, QUALITIES.size - 1)
@@ -296,6 +300,31 @@ class MainActivity : Activity() {
             prefs.edit().putInt("threads", threads).apply()
         }
         c3.addView(rg)
+
+        c3.addView(muted("Overlap segmen (lebih kecil = lebih cepat)").apply { setPadding(0, dp(8), 0, 0) })
+        val og = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        og.addView(RadioButton(this).apply { id = 325; text = "25% · Terbaik (bawaan)" })
+        og.addView(RadioButton(this).apply { id = 312; text = "12% · Seimbang" })
+        og.addView(RadioButton(this).apply { id = 305; text = "5% · Cepat (sambungan bisa terdengar)" })
+        og.check(300 + overlapPct)
+        og.setOnCheckedChangeListener { _, id ->
+            overlapPct = id - 300
+            prefs.edit().putInt("overlap", overlapPct).apply()
+        }
+        c3.addView(og)
+        c3.addView(muted("Hasil dengan overlap berbeda disimpan terpisah di cache."))
+
+        c3.addView(muted("Core CPU").apply { setPadding(0, dp(8), 0, 0) })
+        val cg = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        cg.addView(RadioButton(this).apply { id = 401; text = "Semua core (8)" })
+        cg.addView(RadioButton(this).apply { id = 402; text = "Hanya core besar (4)" })
+        cg.check(if (bigCores) 402 else 401)
+        cg.setOnCheckedChangeListener { _, id ->
+            bigCores = id == 402
+            prefs.edit().putBoolean("bigCores", bigCores).apply()
+        }
+        c3.addView(cg)
+
         val sw = Switch(this).apply {
             text = "Pakai GPU (Vulkan)"
             isChecked = gpu
@@ -356,6 +385,12 @@ class MainActivity : Activity() {
         if (existing.isFile && existing.length() > 1_000_000) setModel(existing, "tersimpan")
         val existing4 = File(File(filesDir, "model"), MODEL4_NAME)
         if (existing4.isFile && existing4.length() > 1_000_000) setModel4(existing4, "tersimpan")
+        if (modelFile == null) {
+            // Shows what is in files/model, to find out why a saved model is missing.
+            val found = File(filesDir, "model").listFiles()
+                ?.joinToString { "${it.name} ${it.length() / 1_000_000} MB" }
+            modelTxt.text = "Belum ada model (files/model: ${if (found.isNullOrEmpty()) "kosong" else found})"
+        }
         // The saved choice; 4 stem only once its file is there.
         val saved = stems
         stemsGroup.check(if (saved == 4 && model4File != null) 204 else 206)
@@ -649,7 +684,11 @@ class MainActivity : Activity() {
         val uri = songUri ?: return
         if (busy) return
         val useQuality = quality
-        val id = cache.makeId(songName, songSize, useQuality, useStems)
+        val useOverlap = overlapPct
+        val useBig = bigCores
+        // 25 % keeps the old id, so songs already in the cache still match.
+        val id = cache.makeId(songName, songSize, useQuality, useStems) +
+            (if (useOverlap != 25) "_o$useOverlap" else "")
         if (cache.has(id)) {
             openEntry(id, "Sudah ada di cache (${QUALITIES[useQuality].tag}). Dibuka tanpa proses ulang.")
             return
@@ -717,6 +756,7 @@ class MainActivity : Activity() {
                     prepared.path, outDir.path,
                     selected = NativeEngine.SOURCES.take(useStems).toSet(),
                     threads = useThreads, gpu = useGpu,
+                    overlap = useOverlap / 100f, bigCores = useBig,
                     listener = NativeEngine.ProgressListener { f, _ ->
                         sepFrac = f
                         dbg.onProgress(f, 0.08f + f * 0.82f)
@@ -781,7 +821,8 @@ class MainActivity : Activity() {
                 }
                 cache.touch(id)
                 dbg.mark("Siapkan pemutar")
-                val mode = (if (useGpu) "GPU" else "CPU") + ", $useThreads segmen, $useStems stem"
+                val mode = (if (useGpu) "GPU" else "CPU") + ", $useThreads segmen, $useStems stem, " +
+                    "overlap $useOverlap%" + (if (useBig) ", core besar" else "")
                 val info = "Proses ${fmt(sepSecs)} · simpan ${fmt(compSecs)} · $mode · " +
                     "${QUALITIES[useQuality].tag}, ${fmtMb(entry.bytes)}"
                 val debug = dbg.report(

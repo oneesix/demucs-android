@@ -34,7 +34,7 @@ object NativeEngine {
     @JvmStatic private external fun nativeAnalyze(path: String): DoubleArray
     @JvmStatic private external fun nativeSeparate(
         prepared: String, outDir: String, write: BooleanArray, threads: Int, computeThreads: Int,
-        gpu: Boolean, listener: ProgressListener?,
+        gpu: Boolean, overlap: Float, bigCores: Boolean, listener: ProgressListener?,
     ): DoubleArray
     @JvmStatic private external fun nativeComputeInfo(computeThreads: Int, gpu: Boolean): String
     @JvmStatic private external fun nativeCancel()
@@ -74,15 +74,18 @@ object NativeEngine {
      * selected source and returns each one's RMS, in [SOURCES] order.
      * [threads] segments run at once (each needs about 0.6 GB); the maths
      * inside them uses [computeThreads] cores (0 = all) and the GPU when
-     * [gpu] is on. Throws CancellationException when cancelled,
-     * RuntimeException on failure.
+     * [gpu] is on. [overlap] is the share of each segment that overlaps
+     * the next (Demucs: 0.25; smaller is faster, joins may become audible).
+     * [bigCores] keeps the maths on the fast cores of a big.LITTLE CPU.
+     * Throws CancellationException when cancelled, RuntimeException on failure.
      */
     fun separate(
         prepared: String, outDir: String, selected: Set<String> = SOURCES.toSet(), threads: Int = 2,
-        computeThreads: Int = 0, gpu: Boolean = true, listener: ProgressListener? = null,
+        computeThreads: Int = 0, gpu: Boolean = true, overlap: Float = 0.25f, bigCores: Boolean = false,
+        listener: ProgressListener? = null,
     ): DoubleArray {
         val write = BooleanArray(SOURCES.size) { SOURCES[it] in selected }
-        return nativeSeparate(prepared, outDir, write, threads, computeThreads, gpu, listener)
+        return nativeSeparate(prepared, outDir, write, threads, computeThreads, gpu, overlap, bigCores, listener)
     }
 
     /** What separation runs on, e.g. "8 cores, GPU: Adreno (TM) 750 (Vulkan 1.3)", or why the GPU is not used. */

@@ -1,13 +1,21 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE // cpu_set_t, sched_setaffinity
+#endif
 #include "pool.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
+
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 namespace sdpool
 {
@@ -44,6 +52,24 @@ struct Job
 };
 
 thread_local bool t_inTask = false;
+
+// Fast cores and whether threads are pinned to them. Written under g_config
+// before the pool's threads start; read by threads as they start.
+std::vector<int> g_bigCpus;
+std::atomic<bool> g_pin{false};
+
+void pin_self()
+{
+#if defined(__linux__)
+    if (!g_pin.load() || g_bigCpus.empty())
+        return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int c : g_bigCpus)
+        CPU_SET(c, &set);
+    sched_setaffinity(0, sizeof(set), &set); // best effort; ignored on failure
+#endif
+}
 
 class Pool
 {
@@ -91,6 +117,7 @@ class Pool
   private:
     void loop()
     {
+        pin_self();
         t_inTask = true;
         std::unique_lock<std::mutex> lk(m_);
         for (;;)
@@ -134,6 +161,8 @@ class Pool
 
 std::mutex g_config;
 int g_threads = 0; // 0 = not set yet
+bool g_bigOnly = false;
+bool g_poolPinned = false; // whether the pool's current threads are pinned
 
 Pool &pool()
 {
@@ -146,18 +175,64 @@ int hardware()
     const unsigned n = std::thread::hardware_concurrency();
     return n ? static_cast<int>(n) : 4;
 }
+
+// CPUs whose max clock is at least 85 % of the fastest one's; empty when a
+// clock cannot be read or every core is equally fast.
+std::vector<int> detect_big_cpus()
+{
+    const int n = hardware();
+    std::vector<long> khz(n, 0);
+    long top = 0;
+    for (int i = 0; i < n; ++i)
+    {
+        char path[96];
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+        std::FILE *f = std::fopen(path, "r");
+        if (!f)
+            return {};
+        long v = 0;
+        const int got = std::fscanf(f, "%ld", &v);
+        std::fclose(f);
+        if (got != 1 || v <= 0)
+            return {};
+        khz[i] = v;
+        top = std::max(top, v);
+    }
+    std::vector<int> big;
+    for (int i = 0; i < n; ++i)
+        if (khz[i] * 100 >= top * 85)
+            big.push_back(i);
+    if (static_cast<int>(big.size()) == n)
+        return {};
+    return big;
+}
 } // namespace
 
 void set_threads(int n)
 {
     std::lock_guard<std::mutex> lk(g_config);
-    const int want = n > 0 ? n : hardware();
-    if (want == g_threads)
+    const bool pin = g_bigOnly && !g_bigCpus.empty();
+    const int want = n > 0 ? n : (pin ? static_cast<int>(g_bigCpus.size()) : hardware());
+    if (want == g_threads && pin == g_poolPinned)
         return;
     g_threads = want;
-    // The callers do maths too, so the pool needs one thread fewer.
+    g_poolPinned = pin;
+    g_pin.store(pin);
+    // The callers do maths too, so the pool needs one thread fewer. New
+    // threads pin themselves (or not) as they start.
     pool().resize(std::max(0, want - 1));
 }
+
+int set_big_cores_only(bool on)
+{
+    std::lock_guard<std::mutex> lk(g_config);
+    static const std::vector<int> big = detect_big_cpus();
+    g_bigCpus = big;
+    g_bigOnly = on;
+    return static_cast<int>(big.size());
+}
+
+void pin_caller() { pin_self(); }
 
 int threads()
 {

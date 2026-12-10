@@ -88,12 +88,14 @@ jdoubleArray nAnalyze(JNIEnv *env, jclass, jstring path)
 }
 
 jdoubleArray nSeparate(JNIEnv *env, jclass, jstring prepared, jstring outDir, jbooleanArray write, jint threads,
-                       jint computeThreads, jboolean gpu, jobject listener)
+                       jint computeThreads, jboolean gpu, jfloat overlap, jboolean bigCores, jobject listener)
 {
     sdengine::SeparateOptions opts;
     opts.threads = threads;
     opts.computeThreads = computeThreads;
     opts.gpu = gpu == JNI_TRUE;
+    opts.overlap = overlap;
+    opts.bigCoresOnly = bigCores == JNI_TRUE;
     if (write && env->GetArrayLength(write) == sdengine::kNumSources)
     {
         jboolean w[sdengine::kNumSources];
@@ -137,7 +139,7 @@ const JNINativeMethod kMethods[] = {
      (void *)nPrepareInput},
     {"nativeAnalyze", "(Ljava/lang/String;)[D", (void *)nAnalyze},
     {"nativeSeparate",
-     "(Ljava/lang/String;Ljava/lang/String;[ZIIZL" SDENGINE_JNI_CLASS "$ProgressListener;)[D",
+     "(Ljava/lang/String;Ljava/lang/String;[ZIIZFZL" SDENGINE_JNI_CLASS "$ProgressListener;)[D",
      (void *)nSeparate},
     {"nativeComputeInfo", "(IZ)Ljava/lang/String;", (void *)nComputeInfo},
     {"nativeCancel", "()V", (void *)nCancel},

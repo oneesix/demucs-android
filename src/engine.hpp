@@ -43,6 +43,11 @@ struct SeparateOptions
     int chunkSeconds = 30;      // unused since segments are scheduled directly
     int computeThreads = 0;     // threads doing maths, all segments together; 0 = all cores
     bool gpu = true;            // use the GPU (Vulkan) for the large products
+    // Share of each segment that overlaps the next (Demucs: 0.25). Smaller
+    // is faster (fewer segments) but the joins can become audible. 0-0.5.
+    float overlap = 0.25f;
+    // Do the maths on the fast cores of a big.LITTLE CPU only (pinned).
+    bool bigCoresOnly = false;
     // Which of the six sources to write, in kSourceNames order.
     std::array<bool, kNumSources> write{{true, true, true, true, true, true}};
 };
