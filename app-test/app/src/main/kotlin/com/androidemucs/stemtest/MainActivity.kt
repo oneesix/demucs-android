@@ -4,7 +4,6 @@ import android.app.Activity
 import android.app.ActivityManager
 import android.content.Intent
 import android.graphics.drawable.GradientDrawable
-import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -17,11 +16,13 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -32,6 +33,18 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.CancellationException
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+private class Quality(val label: String, val tag: String, val bitrate: Int)
+
+private val QUALITIES = listOf(
+    Quality("Hemat · AAC 96k (±11 MB per lagu 2:26)", "AAC 96k", 96_000),
+    Quality("Seimbang · AAC 128k (±14 MB)", "AAC 128k", 128_000),
+    Quality("Tinggi · AAC 256k (±28 MB)", "AAC 256k", 256_000),
+    Quality("Lossless · WAV (±155 MB)", "WAV", 0),
+)
 
 class MainActivity : Activity() {
     private companion object {
@@ -44,6 +57,27 @@ class MainActivity : Activity() {
         const val MODEL_URL =
             "https://huggingface.co/adefossez/HTDemucs-6s/resolve/3c5ee475be622df764938de97e4281a7b07ffa58/5c90dfd2.safetensors"
         const val MODEL_SHA = "d2a1745f0744721f6b8ca5bf469b67c651ea5ed1b52998cab033b2158609d411"
+
+        // Stem order in the player (a 4-stem song only has the first, second, third and last ones).
+        val ORDER = listOf("vocals", "drums", "bass", "guitar", "piano", "other")
+        val LABELS = mapOf(
+            "vocals" to "Vocals", "drums" to "Drums", "bass" to "Bass",
+            "guitar" to "Guitar", "piano" to "Piano", "other" to "Other",
+        )
+        val COLORS = mapOf(
+            "vocals" to 0xFFD97706.toInt(), "drums" to 0xFFDC2626.toInt(), "bass" to 0xFF7C3AED.toInt(),
+            "guitar" to 0xFF059669.toInt(), "piano" to 0xFF2563EB.toInt(), "other" to 0xFF6B7280.toInt(),
+        )
+        // Preset name to the stems it mutes. Presets that mute no stem of the song are hidden.
+        val PRESETS: List<Pair<String, List<String>>> = listOf(
+            "Original" to emptyList(),
+            "Tanpa vokal" to listOf("vocals"),
+            "Tanpa drum" to listOf("drums"),
+            "Tanpa bass" to listOf("bass"),
+            "Tanpa gitar" to listOf("guitar"),
+            "Tanpa piano" to listOf("piano"),
+            "Hanya vokal" to listOf("drums", "bass", "guitar", "piano", "other"),
+        )
     }
 
     private val ui = Handler(Looper.getMainLooper())
@@ -89,13 +123,44 @@ class MainActivity : Activity() {
     private lateinit var pBar: ProgressBar
     private lateinit var pElapsed: TextView
     private lateinit var pEta: TextView
-    private lateinit var resCard: LinearLayout
-    private lateinit var resTime: TextView
-    private lateinit var stemsBox: LinearLayout
+    private lateinit var cache: StemCache
+    private var quality = 1
+    private var quotaGb = 5
+    private var songName = ""
+    private var songSize = 0L
 
-    private val players = HashMap<String, MediaPlayer>()
-    private val playBtns = HashMap<String, Button>()
-    private val playBars = HashMap<String, ProgressBar>()
+    private lateinit var playerCard: LinearLayout
+    private lateinit var playerTitle: TextView
+    private lateinit var playerInfo: TextView
+    private lateinit var playBtn: Button
+    private lateinit var posBar: SeekBar
+    private lateinit var curTxt: TextView
+    private lateinit var durTxt: TextView
+    private lateinit var chipRow: LinearLayout
+    private lateinit var stemRows: LinearLayout
+    private lateinit var quotaTxt: TextView
+    private lateinit var quotaBar: SeekBar
+    private lateinit var cacheSummary: TextView
+    private lateinit var clearBtn: Button
+    private lateinit var cacheList: LinearLayout
+
+    private var mixer: StemMixer? = null
+    private var currentId: String? = null
+    private var names: List<String> = emptyList() // stems of the song in the player
+    private var vol = IntArray(0)
+    private var mute = BooleanArray(0)
+    private var solo = BooleanArray(0)
+    private var visiblePresets: List<Pair<String, List<String>>> = emptyList()
+    private var presetIdx = 0
+    private var dragging = false
+    private val chipBtns = ArrayList<Button>()
+    private val muteBtns = ArrayList<Button>()
+    private val soloBtns = ArrayList<Button>()
+    private val pctTxts = ArrayList<TextView>()
+    private val volBars = ArrayList<SeekBar>()
+    private val rowViews = ArrayList<View>()
+    private val levelBars = ArrayList<ProgressBar>()
+    private val normalText: Int by lazy { TextView(this).currentTextColor }
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -108,15 +173,17 @@ class MainActivity : Activity() {
 
     private val playTicker = object : Runnable {
         override fun run() {
-            var any = false
-            for ((name, mp) in players) {
-                if (mp.isPlaying) {
-                    any = true
-                    val d = mp.duration
-                    if (d > 0) playBars[name]?.progress = (mp.currentPosition.toLong() * 1000 / d).toInt()
-                }
+            val m = mixer ?: return
+            val p = m.positionMs
+            if (!dragging) {
+                posBar.progress = p.toInt()
+                curTxt.text = fmt(p / 1000.0)
             }
-            if (any) ui.postDelayed(this, 200)
+            playBtn.text = if (m.isPlaying) "⏸" else "▶"
+            for (i in levelBars.indices) {
+                if (i < m.levels.size) levelBars[i].progress = (m.levels[i] * 100).toInt().coerceIn(0, 100)
+            }
+            ui.postDelayed(this, 200)
         }
     }
 
@@ -133,6 +200,9 @@ class MainActivity : Activity() {
         threads = prefs.getInt("threads", defThreads).coerceIn(1, 3)
         gpu = prefs.getBoolean("gpu", true)
         stems = if (prefs.getInt("stems", 6) == 4) 4 else 6
+        cache = StemCache(this)
+        quality = prefs.getInt("quality", 1).coerceIn(0, QUALITIES.size - 1)
+        quotaGb = prefs.getInt("quotaGb", 5).coerceIn(1, 20)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -273,20 +343,11 @@ class MainActivity : Activity() {
         })
         root.addView(progCard)
 
-        // Result card
-        resCard = card("")
-        resCard.visibility = View.GONE
-        val rRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        rRow.addView(TextView(this).apply {
-            text = "Hasil"
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        resTime = muted("")
-        rRow.addView(resTime)
-        resCard.addView(rRow)
-        stemsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        resCard.addView(stemsBox)
-        root.addView(resCard)
+        // Player and cache
+        playerCard = buildPlayerCard()
+        playerCard.visibility = View.GONE
+        root.addView(playerCard)
+        root.addView(buildCacheCard())
 
         val existing = File(File(filesDir, "model"), MODEL_NAME)
         if (existing.isFile && existing.length() > 1_000_000) setModel(existing, "tersimpan")
@@ -298,13 +359,24 @@ class MainActivity : Activity() {
         stems = saved
         showStems()
         loadInfo(ramGb)
+        Thread { cache.cleanTmp() }.start()
+        refreshCache()
         refresh()
     }
 
     override fun onDestroy() {
         super.onDestroy()
         ui.removeCallbacksAndMessages(null)
-        stopAllPlayers()
+        stopPlayer()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // No foreground service yet: pause instead of being killed in the background.
+        if (mixer?.isPlaying == true) {
+            mixer?.pause()
+            playBtn.text = "▶"
+        }
     }
 
     // ---------- small UI helpers ----------
@@ -406,7 +478,9 @@ class MainActivity : Activity() {
             REQ_MODEL4 -> importModel(uri, four = true)
             REQ_SONG -> {
                 songUri = uri
-                songTxt.text = displayName(uri)
+                songName = displayName(uri)
+                songSize = querySize(uri)
+                songTxt.text = songName
                 songTxt.setTextColor(modelTxt.textColors)
                 refresh()
             }
@@ -418,6 +492,13 @@ class MainActivity : Activity() {
             if (c.moveToFirst()) return c.getString(0)
         }
         return uri.lastPathSegment ?: "lagu"
+    }
+
+    private fun querySize(uri: Uri): Long {
+        contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) return c.getLong(0)
+        }
+        return 0L
     }
 
     private fun hex(md: MessageDigest) = md.digest().joinToString("") { "%02x".format(it) }
@@ -547,17 +628,34 @@ class MainActivity : Activity() {
         ui.post { render() }
     }
 
+    private fun fmtMb(bytes: Long) = "%.1f MB".format(bytes / 1e6)
+
+    private fun ago(t: Long): String {
+        val m = (System.currentTimeMillis() - t) / 60000
+        return when {
+            m < 1 -> "baru saja"
+            m < 60 -> "$m menit lalu"
+            m < 1440 -> "${m / 60} jam lalu"
+            else -> "${m / 1440} hari lalu"
+        }
+    }
+
     private fun startSeparation() {
         val model = activeModel() ?: return
         val useStems = activeStems()
         val uri = songUri ?: return
         if (busy) return
+        val useQuality = quality
+        val id = cache.makeId(songName, songSize, useQuality, useStems)
+        if (cache.has(id)) {
+            openEntry(id, "Sudah ada di cache (${QUALITIES[useQuality].tag}). Dibuka tanpa proses ulang.")
+            return
+        }
         busy = true
         running = true
         cancelled = false
-        stopAllPlayers()
+        stopPlayer()
         setStatus(null)
-        resCard.visibility = View.GONE
         progCard.visibility = View.VISIBLE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         t0 = SystemClock.elapsedRealtime()
@@ -571,10 +669,14 @@ class MainActivity : Activity() {
 
         val useThreads = threads
         val useGpu = gpu
+        val bitrate = QUALITIES[useQuality].bitrate
+        val title = songName.substringBeforeLast('.', songName)
+        val quotaBytes = quotaGb * 1_000_000_000L
         Thread {
             val raw = File(cacheDir, "raw.f32")
             val prepared = File(cacheDir, "prepared.f32")
             val outDir = File(filesDir, "out").apply { mkdirs() }
+            val tmp = cache.tmpDir(id)
             try {
                 NativeEngine.loadModel(model.path)
                 val got = NativeEngine.modelSources()
@@ -609,13 +711,46 @@ class MainActivity : Activity() {
                     threads = useThreads, gpu = useGpu,
                     listener = NativeEngine.ProgressListener { f, _ ->
                         sepFrac = f
-                        report(0.08f + f * 0.92f, "Memisahkan stem")
+                        report(0.08f + f * 0.82f, "Memisahkan stem")
                         !cancelled
                     },
                 )
-                val secs = (SystemClock.elapsedRealtime() - t0) / 1000.0
+                val sepSecs = (SystemClock.elapsedRealtime() - t0) / 1000.0
+
+                // Keep the result in the cache, as AAC or as the WAV files themselves.
+                val tc = SystemClock.elapsedRealtime()
+                tmp.deleteRecursively()
+                tmp.mkdirs()
+                val stemNames = ORDER.filter { File(outDir, "$it.wav").isFile }
+                if (stemNames.isEmpty()) throw IllegalStateException("Engine tidak menghasilkan stem")
+                if (bitrate == 0) {
+                    report(0.95f, "Menyimpan stem")
+                    for (n in stemNames) {
+                        val src = File(outDir, "$n.wav")
+                        val dst = File(tmp, "$n.wav")
+                        if (!src.renameTo(dst)) {
+                            src.copyTo(dst, overwrite = true)
+                            src.delete()
+                        }
+                    }
+                } else {
+                    compress(stemNames, outDir, tmp, bitrate)
+                }
+                val compSecs = (SystemClock.elapsedRealtime() - tc) / 1000.0
+                cache.writeMeta(tmp, title, useQuality, useStems, sepSecs, dec.seconds)
+                cache.dir(id).deleteRecursively()
+                if (!tmp.renameTo(cache.dir(id))) throw IOException("Gagal menyimpan ke cache")
+                cache.evict(quotaBytes, id)
+
+                report(0.99f, "Menyiapkan pemutar")
+                val (entry, files) = loadForPlayback(id) { n, total ->
+                    report(0.99f, "Menyiapkan stem $n/$total")
+                }
+                cache.touch(id)
                 val mode = (if (useGpu) "GPU" else "CPU") + ", $useThreads segmen, $useStems stem"
-                ui.post { showResults(outDir, "Selesai ${fmt(secs)} · $mode") }
+                val info = "Proses ${fmt(sepSecs)} · simpan ${fmt(compSecs)} · $mode · " +
+                    "${QUALITIES[useQuality].tag}, ${fmtMb(entry.bytes)}"
+                ui.post { showPlayer(entry, files, info) }
             } catch (e: CancellationException) {
                 ui.post { setStatus("Dibatalkan.") }
             } catch (e: Throwable) {
@@ -623,86 +758,481 @@ class MainActivity : Activity() {
             } finally {
                 raw.delete()
                 prepared.delete()
+                outDir.listFiles()?.forEach {
+                    if (it.name.endsWith(".wav") || it.name.endsWith(".part")) it.delete()
+                }
+                tmp.deleteRecursively()
                 running = false
                 busy = false
                 ui.post {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     progCard.visibility = View.GONE
                     refresh()
+                    refreshCache()
                 }
             }
         }.start()
     }
 
-    // ---------- results and playback ----------
+    /** Encodes each stem WAV in [from] to an .m4a in [to], three at a time. */
+    private fun compress(stemNames: List<String>, from: File, to: File, bitrate: Int) {
+        val pool = Executors.newFixedThreadPool(3)
+        val done = AtomicInteger(0)
+        try {
+            val jobs = stemNames.map { n ->
+                pool.submit(Runnable {
+                    StemCodec.encodeAac(File(from, "$n.wav"), File(to, "$n.m4a"), bitrate) { cancelled }
+                    val d = done.incrementAndGet()
+                    report(0.90f + d.toFloat() / stemNames.size * 0.08f, "Mengompres stem $d/${stemNames.size}")
+                })
+            }
+            for (j in jobs) {
+                try {
+                    j.get()
+                } catch (e: ExecutionException) {
+                    throw e.cause ?: e
+                }
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
 
-    private fun showResults(outDir: File, summary: String) {
-        resTime.text = summary
-        stemsBox.removeAllViews()
-        playBtns.clear()
-        playBars.clear()
-        for (name in NativeEngine.SOURCES) {
-            val f = File(outDir, "$name.wav")
-            if (!f.isFile) continue
+    // ---------- opening a cached song ----------
+
+    /** Blocking. Returns the entry and one playable WAV per stem (AAC is decoded to a temp folder). */
+    private fun loadForPlayback(id: String, onStep: (Int, Int) -> Unit): Pair<CacheEntry, List<File>> {
+        val e = cache.list().firstOrNull { it.id == id }
+            ?: throw IllegalStateException("Lagu tidak ada di cache")
+        val avail = ORDER.filter { File(e.dir, "$it.wav").isFile || File(e.dir, "$it.m4a").isFile }
+        if (avail.isEmpty()) throw IllegalStateException("File stem tidak ditemukan")
+        val playDir = File(cacheDir, "play").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val files = ArrayList<File>()
+        for ((i, n) in avail.withIndex()) {
+            val wav = File(e.dir, "$n.wav")
+            if (wav.isFile) {
+                files.add(wav)
+                continue
+            }
+            onStep(i + 1, avail.size)
+            val out = File(playDir, "$n.wav")
+            StemCodec.decodeToWav(File(e.dir, "$n.m4a"), out) { false }
+            files.add(out)
+        }
+        return Pair(e, files)
+    }
+
+    private fun openEntry(id: String, note: String? = null) {
+        if (busy) return
+        busy = true
+        refresh()
+        stopPlayer()
+        setStatus("Menyiapkan stem…")
+        Thread {
+            try {
+                val (e, files) = loadForPlayback(id) { n, total ->
+                    ui.post { setStatus("Menyiapkan stem $n/$total…") }
+                }
+                cache.touch(id)
+                val info = "Dari cache · diproses ${fmt(e.procSec)} · ${e.stems} stem · " +
+                    "${QUALITIES[e.quality.coerceIn(0, QUALITIES.size - 1)].tag}, ${fmtMb(e.bytes)}"
+                ui.post {
+                    setStatus(note)
+                    showPlayer(e, files, info)
+                }
+            } catch (t: Throwable) {
+                ui.post { setStatus("Gagal membuka: ${t.message ?: t.javaClass.simpleName}") }
+            } finally {
+                busy = false
+                ui.post {
+                    refresh()
+                    refreshCache()
+                }
+            }
+        }.start()
+    }
+
+    // ---------- player ----------
+
+    private fun smallBtn(t: String) = Button(this).apply {
+        text = t
+        isAllCaps = false
+        minWidth = 0
+        minimumWidth = 0
+        minHeight = 0
+        minimumHeight = 0
+        setPadding(dp(12), dp(6), dp(12), dp(6))
+    }
+
+    private fun styleToggle(b: Button, on: Boolean, color: Int) {
+        b.setBackgroundColor(if (on) color else 0x22888888)
+        b.setTextColor(if (on) 0xFFFFFFFF.toInt() else normalText)
+    }
+
+    private fun styleChip(b: Button, on: Boolean) {
+        b.background = GradientDrawable().apply {
+            cornerRadius = dp(20).toFloat()
+            setColor(if (on) 0xFF5B5BD6.toInt() else 0x22888888)
+        }
+        b.setTextColor(if (on) 0xFFFFFFFF.toInt() else normalText)
+    }
+
+    private fun buildPlayerCard(): LinearLayout {
+        val c = card("PLAYER STEM")
+        playerTitle = TextView(this).apply {
+            textSize = 16f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        playerInfo = muted("")
+        c.addView(playerTitle)
+        c.addView(playerInfo)
+
+        val tr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        playBtn = Button(this).apply {
+            text = "▶"
+            textSize = 20f
+            setOnClickListener { togglePlay() }
+        }
+        val mid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        posBar = SeekBar(this).apply {
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser) curTxt.text = fmt(p / 1000.0)
+                }
+
+                override fun onStartTrackingTouch(sb: SeekBar?) {
+                    dragging = true
+                }
+
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    dragging = false
+                    mixer?.seekToMs((sb?.progress ?: 0).toLong())
+                }
+            })
+        }
+        val tt = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        curTxt = muted("0:00")
+        durTxt = muted("0:00").apply { gravity = Gravity.END }
+        tt.addView(curTxt, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        tt.addView(durTxt, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        mid.addView(posBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        mid.addView(tt)
+        tr.addView(playBtn, LinearLayout.LayoutParams(dp(64), WRAP_CONTENT))
+        tr.addView(mid, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        c.addView(tr)
+
+        val hs = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        hs.addView(chipRow)
+        c.addView(hs)
+
+        stemRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        c.addView(stemRows)
+        return c
+    }
+
+    private fun buildChips() {
+        chipRow.removeAllViews()
+        chipBtns.clear()
+        visiblePresets = PRESETS.filter { (_, mset) -> mset.isEmpty() || mset.any { it in names } }
+        for ((k, p) in visiblePresets.withIndex()) {
+            val b = smallBtn(p.first).apply { setOnClickListener { applyPreset(k) } }
+            chipRow.addView(b, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = dp(8) })
+            chipBtns.add(b)
+        }
+    }
+
+    private fun buildStemRows() {
+        stemRows.removeAllViews()
+        muteBtns.clear()
+        soloBtns.clear()
+        pctTxts.clear()
+        volBars.clear()
+        rowViews.clear()
+        levelBars.clear()
+        for ((i, n) in names.withIndex()) {
             val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(10), 0, 0)
+            }
+            val top = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(6), 0, dp(6))
             }
-            val btn = Button(this).apply {
-                text = "▶"
-                setOnClickListener { toggle(name, f) }
+            val dot = View(this).apply {
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(4).toFloat()
+                    setColor(COLORS[n] ?: 0xFF6B7280.toInt())
+                }
             }
-            val mid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            mid.addView(TextView(this).apply { text = name.replaceFirstChar { it.uppercase() } })
-            val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000 }
-            mid.addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, dp(8)))
-            row.addView(btn, LinearLayout.LayoutParams(dp(64), WRAP_CONTENT))
-            row.addView(mid, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(8) })
-            row.addView(muted("%.1f MB".format(f.length() / 1e6)).apply { setPadding(dp(8), 0, 0, 0) })
-            stemsBox.addView(row)
-            playBtns[name] = btn
-            playBars[name] = bar
+            top.addView(dot, LinearLayout.LayoutParams(dp(12), dp(12)).apply { rightMargin = dp(8) })
+            top.addView(TextView(this).apply {
+                text = LABELS[n] ?: n
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            val mBtn = smallBtn("M").apply { setOnClickListener { mute[i] = !mute[i]; manualChange() } }
+            val sBtn = smallBtn("S").apply { setOnClickListener { solo[i] = !solo[i]; manualChange() } }
+            val pct = muted("100%").apply {
+                gravity = Gravity.END
+                minWidth = dp(52)
+            }
+            top.addView(mBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(6) })
+            top.addView(sBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(6) })
+            top.addView(pct)
+            val bar = SeekBar(this).apply {
+                max = 150
+                progress = 100
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                        if (fromUser) {
+                            vol[i] = p
+                            manualChange()
+                        }
+                    }
+
+                    override fun onStartTrackingTouch(sb: SeekBar?) {}
+
+                    override fun onStopTrackingTouch(sb: SeekBar?) {}
+                })
+            }
+            val lv = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
+            row.addView(top)
+            row.addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            row.addView(lv, LinearLayout.LayoutParams(MATCH_PARENT, dp(4)))
+            stemRows.addView(row)
+            muteBtns.add(mBtn)
+            soloBtns.add(sBtn)
+            pctTxts.add(pct)
+            volBars.add(bar)
+            rowViews.add(row)
+            levelBars.add(lv)
         }
-        resCard.visibility = View.VISIBLE
     }
 
-    private fun toggle(name: String, file: File) {
-        val btn = playBtns[name] ?: return
-        var mp = players[name]
-        if (mp == null) {
-            mp = MediaPlayer()
-            try {
-                mp.setDataSource(file.path)
-                mp.prepare()
-            } catch (e: Exception) {
-                mp.release()
-                Toast.makeText(this, "Gagal memutar: ${e.message}", Toast.LENGTH_SHORT).show()
-                return
-            }
-            mp.setOnCompletionListener {
-                it.seekTo(0)
-                btn.text = "▶"
-                playBars[name]?.progress = 0
-            }
-            players[name] = mp
+    private fun syncViews() {
+        val anySolo = solo.any { it }
+        for (i in names.indices) {
+            if (volBars[i].progress != vol[i]) volBars[i].progress = vol[i]
+            pctTxts[i].text = "${vol[i]}%"
+            styleToggle(muteBtns[i], mute[i], 0xFFDC2626.toInt())
+            styleToggle(soloBtns[i], solo[i], 0xFFCA8A04.toInt())
+            rowViews[i].alpha = if (!mute[i] && (!anySolo || solo[i])) 1f else 0.45f
         }
-        if (mp.isPlaying) {
-            mp.pause()
-            btn.text = "▶"
+        for ((k, b) in chipBtns.withIndex()) styleChip(b, k == presetIdx)
+    }
+
+    private fun manualChange() {
+        presetIdx = -1
+        syncViews()
+        mixer?.setMix(vol, mute, solo)
+    }
+
+    private fun applyPreset(k: Int) {
+        val mset = visiblePresets[k].second
+        for (i in names.indices) {
+            vol[i] = 100
+            solo[i] = false
+            mute[i] = names[i] in mset
+        }
+        presetIdx = k
+        syncViews()
+        mixer?.setMix(vol, mute, solo)
+    }
+
+    private fun togglePlay() {
+        val m = mixer ?: return
+        if (m.isPlaying) {
+            m.pause()
+            playBtn.text = "▶"
         } else {
-            mp.start()
-            btn.text = "⏸"
-            ui.removeCallbacks(playTicker)
-            ui.post(playTicker)
+            m.play()
+            playBtn.text = "⏸"
         }
     }
 
-    private fun stopAllPlayers() {
-        ui.removeCallbacks(playTicker)
-        for (mp in players.values) {
-            try { mp.release() } catch (_: Exception) {}
+    private fun onTrackEnded() {
+        playBtn.text = "▶"
+        posBar.progress = 0
+        curTxt.text = "0:00"
+    }
+
+    private fun showPlayer(e: CacheEntry, files: List<File>, summary: String) {
+        releaseMixer()
+        val m = try {
+            StemMixer(files)
+        } catch (ex: Throwable) {
+            setStatus("Gagal membuka stem: ${ex.message ?: ex.javaClass.simpleName}")
+            return
         }
-        players.clear()
+        mixer = m
+        currentId = e.id
+        names = files.map { it.nameWithoutExtension }
+        vol = IntArray(names.size) { 100 }
+        mute = BooleanArray(names.size)
+        solo = BooleanArray(names.size)
+        m.onEnded = { ui.post { onTrackEnded() } }
+        m.onError = { msg -> ui.post { setStatus("Player error: $msg") } }
+        buildStemRows()
+        buildChips()
+        applyPreset(0)
+        playerTitle.text = e.title
+        playerInfo.text = summary
+        posBar.max = m.durationMs.toInt()
+        posBar.progress = 0
+        curTxt.text = "0:00"
+        durTxt.text = fmt(m.durationMs / 1000.0)
+        playBtn.text = "▶"
+        playerCard.visibility = View.VISIBLE
+        ui.removeCallbacks(playTicker)
+        ui.post(playTicker)
+    }
+
+    private fun releaseMixer() {
+        ui.removeCallbacks(playTicker)
+        mixer?.release()
+        mixer = null
+        currentId = null
+    }
+
+    private fun stopPlayer() {
+        releaseMixer()
+        File(cacheDir, "play").deleteRecursively()
+        if (::playerCard.isInitialized) playerCard.visibility = View.GONE
+    }
+
+    // ---------- cache screen ----------
+
+    private fun buildCacheCard(): LinearLayout {
+        val c = card("CACHE STEM")
+        c.addView(muted("Kualitas simpan (hasil lama tidak berubah)"))
+        val qg = RadioGroup(this)
+        for ((i, q) in QUALITIES.withIndex()) {
+            qg.addView(RadioButton(this).apply {
+                id = 300 + i
+                text = q.label
+            })
+        }
+        qg.check(300 + quality)
+        qg.setOnCheckedChangeListener { _, id ->
+            quality = id - 300
+            prefs.edit().putInt("quality", quality).apply()
+        }
+        c.addView(qg)
+
+        quotaTxt = TextView(this).apply {
+            setPadding(0, dp(8), 0, 0)
+            text = "Kuota cache: $quotaGb GB"
+        }
+        c.addView(quotaTxt)
+        quotaBar = SeekBar(this).apply {
+            max = 19
+            progress = quotaGb - 1
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser) {
+                        quotaGb = p + 1
+                        quotaTxt.text = "Kuota cache: $quotaGb GB"
+                    }
+                }
+
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    prefs.edit().putInt("quotaGb", quotaGb).apply()
+                    val q = quotaGb * 1_000_000_000L
+                    val keep = currentId
+                    Thread {
+                        cache.evict(q, keep)
+                        ui.post { refreshCache() }
+                    }.start()
+                }
+            })
+        }
+        c.addView(quotaBar)
+        c.addView(muted("Kalau penuh, lagu paling lama otomatis dihapus."))
+
+        val sRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        cacheSummary = TextView(this).apply { setTypeface(typeface, android.graphics.Typeface.BOLD) }
+        clearBtn = Button(this).apply {
+            text = "Hapus semua"
+            setOnClickListener { clearAll() }
+        }
+        sRow.addView(cacheSummary, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        sRow.addView(clearBtn)
+        c.addView(sRow)
+        cacheList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        c.addView(cacheList)
+        return c
+    }
+
+    private fun refreshCache() {
+        Thread {
+            val list = cache.list()
+            ui.post { drawCache(list) }
+        }.start()
+    }
+
+    private fun drawCache(list: List<CacheEntry>) {
+        cacheSummary.text = "${list.size} lagu · ${fmtMb(list.sumOf { it.bytes })}"
+        clearBtn.isEnabled = list.isNotEmpty()
+        cacheList.removeAllViews()
+        for (e in list) {
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(12), 0, 0)
+            }
+            val r1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            r1.addView(TextView(this).apply {
+                text = e.title
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            r1.addView(muted(fmtMb(e.bytes)))
+            box.addView(r1)
+            val tag = QUALITIES[e.quality.coerceIn(0, QUALITIES.size - 1)].tag
+            box.addView(muted("${ago(e.lastUsed)} · $tag · ${e.stems} stem · diproses ${fmt(e.procSec)}"))
+            val br = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            br.addView(Button(this).apply {
+                text = "Buka"
+                setOnClickListener { openEntry(e.id) }
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            br.addView(Button(this).apply {
+                text = "Hapus"
+                setOnClickListener { deleteEntry(e.id) }
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            box.addView(br)
+            cacheList.addView(box)
+        }
+    }
+
+    private fun deleteEntry(id: String) {
+        if (busy) return
+        if (id == currentId) stopPlayer()
+        Thread {
+            cache.delete(id)
+            ui.post { refreshCache() }
+        }.start()
+    }
+
+    private fun clearAll() {
+        if (busy) return
+        stopPlayer()
+        Thread {
+            cache.clear()
+            ui.post {
+                setStatus("Semua cache dihapus.")
+                refreshCache()
+            }
+        }.start()
     }
 }
