@@ -54,6 +54,12 @@ function(sdengine_library name)
     -fexceptions -frtti -fvisibility=hidden -fvisibility-inlines-hidden
     -Wno-unused-parameter -Wno-sign-compare)
   target_compile_definitions(${name} PUBLIC NDEBUG EIGEN_NO_DEBUG)
+  if(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a")
+    # Instruction scheduling for the Cortex-A715 big cores of the MediaTek
+    # Dimensity 8300 (-Ultra). -mtune adds no new instructions, so the
+    # library still runs on every arm64 phone.
+    target_compile_options(${name} PRIVATE -mtune=cortex-a715)
+  endif()
   if(ARG_PROFILE)
     target_compile_definitions(${name} PUBLIC SD_PROFILE)
   endif()

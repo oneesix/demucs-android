@@ -14,6 +14,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
+#include <mutex>
 
 namespace sdgemm
 {
@@ -96,6 +98,23 @@ bool gpu_gemm(bool ta, bool tb, int M, int N, int K, float alpha, const float *A
 } // namespace
 
 void set_gpu_min_macs(double macs) { g_gpuMinMacs.store(macs); }
+
+void tune_for_cpu()
+{
+#if defined(__aarch64__)
+    static std::once_flag once;
+    std::call_once(once, [] {
+        // Cortex-A715 (Dimensity 8300 big cores): 64 KB L1D, 512 KB L2;
+        // Cortex-A510: 32 KB L1D; 4 MB L3 shared by all eight. 32 KB / 512 KB
+        // fits both kinds of core, and 1 MB is a fair share of the L3 when
+        // several cores multiply at once. Values are only ever raised.
+        const std::ptrdiff_t l1 = std::max<std::ptrdiff_t>(Eigen::l1CacheSize(), 32 * 1024);
+        const std::ptrdiff_t l2 = std::max<std::ptrdiff_t>(Eigen::l2CacheSize(), 512 * 1024);
+        const std::ptrdiff_t l3 = std::max<std::ptrdiff_t>(Eigen::l3CacheSize(), 1024 * 1024);
+        Eigen::setCpuCacheSizes(l1, l2, l3);
+    });
+#endif
+}
 
 void gemm_cpu(bool ta, bool tb, int M, int N, int K, float alpha, const float *A, int lda, const float *B, int ldb,
               float beta, float *C, int ldc)

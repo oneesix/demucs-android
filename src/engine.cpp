@@ -3,6 +3,7 @@
 
 #include "dsp.hpp"
 #include "model.hpp"
+#include "gemm.hpp"
 #include "gpu.hpp"
 #include "safetensors.hpp"
 #include "pool.hpp"
@@ -585,6 +586,7 @@ SeparateResult separate(const std::string &preparedPath,
     // and the GPU when it is on.
     sdpool::set_threads(opts.computeThreads);
     sdgpu::set_enabled(opts.gpu);
+    sdgemm::tune_for_cpu(); // before the workers start
 
     // Demucs' transition weight: a triangle over the segment.
     std::vector<float> weight(SEG, 0.0f);

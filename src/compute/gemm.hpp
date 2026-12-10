@@ -25,4 +25,9 @@ void gemm_cpu(bool transA, bool transB, int M, int N, int K, float alpha,
 
 // Products smaller than this many multiply-adds stay on the CPU.
 void set_gpu_min_macs(double macs);
+
+// Tells Eigen the real cache sizes of current phone cores (Eigen cannot
+// read them on ARM and falls back to a 16 KB L1). Call once before any
+// worker thread starts; later calls do nothing.
+void tune_for_cpu();
 } // namespace sdgemm
