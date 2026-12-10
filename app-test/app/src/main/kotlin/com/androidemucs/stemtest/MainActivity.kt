@@ -37,7 +37,10 @@ class MainActivity : Activity() {
     private companion object {
         const val REQ_MODEL = 1
         const val REQ_SONG = 2
+        const val REQ_MODEL4 = 3
         const val MODEL_NAME = "htdemucs_6s.safetensors"
+        // 4-stem model (htdemucs), imported by the user; kept beside the 6s one.
+        const val MODEL4_NAME = "htdemucs_4s.safetensors"
         const val MODEL_URL =
             "https://huggingface.co/adefossez/HTDemucs-6s/resolve/3c5ee475be622df764938de97e4281a7b07ffa58/5c90dfd2.safetensors"
         const val MODEL_SHA = "d2a1745f0744721f6b8ca5bf469b67c651ea5ed1b52998cab033b2158609d411"
@@ -47,6 +50,8 @@ class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("stemtest", MODE_PRIVATE) }
 
     private var modelFile: File? = null
+    private var model4File: File? = null
+    private var stems = 6 // model in use: 6 or 4 stems (saved as "stems")
     private var songUri: Uri? = null
     private var threads = 2
     private var gpu = true
@@ -67,6 +72,12 @@ class MainActivity : Activity() {
     private lateinit var modelBar: ProgressBar
     private lateinit var dlBtn: Button
     private lateinit var pickModelBtn: Button
+    private lateinit var subTxt: TextView
+    private lateinit var model4Txt: TextView
+    private lateinit var model4Tag: TextView
+    private lateinit var pickModel4Btn: Button
+    private lateinit var stemsGroup: RadioGroup
+    private lateinit var use4Btn: RadioButton
     private lateinit var songTxt: TextView
     private lateinit var pickSongBtn: Button
     private lateinit var infoTxt: TextView
@@ -121,6 +132,7 @@ class MainActivity : Activity() {
         val defThreads = if (ramGb < 6) 1 else if (ramGb < 10) 2 else 3
         threads = prefs.getInt("threads", defThreads).coerceIn(1, 3)
         gpu = prefs.getBoolean("gpu", true)
+        stems = if (prefs.getInt("stems", 6) == 4) 4 else 6
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -137,9 +149,8 @@ class MainActivity : Activity() {
             textSize = 20f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
         })
-        root.addView(muted("Pisahkan lagu jadi 6 stem (Demucs htdemucs_6s)").apply {
-            setPadding(0, 0, 0, dp(12))
-        })
+        subTxt = muted("").apply { setPadding(0, 0, 0, dp(12)) }
+        root.addView(subTxt)
 
         // 1. Model
         val c1 = card("1. MODEL")
@@ -149,7 +160,7 @@ class MainActivity : Activity() {
         mRow.addView(modelTxt, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         mRow.addView(modelTag)
         c1.addView(mRow)
-        c1.addView(muted("htdemucs_6s · 55 MB"))
+        c1.addView(muted("6 stem · htdemucs_6s · 55 MB"))
         val mBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         dlBtn = Button(this).apply { text = "Unduh"; setOnClickListener { downloadModel() } }
         pickModelBtn = Button(this).apply {
@@ -164,6 +175,36 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         c1.addView(modelBar, LinearLayout.LayoutParams(MATCH_PARENT, dp(10)))
+
+        // 4-stem model: its own file, so it never replaces the 6-stem one.
+        val m4Row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(12), 0, 0)
+        }
+        model4Txt = TextView(this).apply { text = "Belum ada model 4 stem" }
+        model4Tag = muted("kosong")
+        m4Row.addView(model4Txt, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        m4Row.addView(model4Tag)
+        c1.addView(m4Row)
+        c1.addView(muted("4 stem · htdemucs · ±80 MB"))
+        pickModel4Btn = Button(this).apply {
+            text = "Pilih file"
+            setOnClickListener { pick("*/*", REQ_MODEL4) }
+        }
+        c1.addView(pickModel4Btn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        c1.addView(muted("Pakai model:").apply { setPadding(0, dp(8), 0, 0) })
+        stemsGroup = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
+        stemsGroup.addView(RadioButton(this).apply { id = 206; text = "6 stem  " })
+        use4Btn = RadioButton(this).apply { id = 204; text = "4 stem  "; isEnabled = false }
+        stemsGroup.addView(use4Btn)
+        stemsGroup.check(206)
+        stemsGroup.setOnCheckedChangeListener { _, id ->
+            stems = if (id == 204) 4 else 6
+            prefs.edit().putInt("stems", stems).apply()
+            showStems()
+        }
+        c1.addView(stemsGroup)
         root.addView(c1)
 
         // 2. Song
@@ -249,6 +290,13 @@ class MainActivity : Activity() {
 
         val existing = File(File(filesDir, "model"), MODEL_NAME)
         if (existing.isFile && existing.length() > 1_000_000) setModel(existing, "tersimpan")
+        val existing4 = File(File(filesDir, "model"), MODEL4_NAME)
+        if (existing4.isFile && existing4.length() > 1_000_000) setModel4(existing4, "tersimpan")
+        // The saved choice; 4 stem only once its file is there.
+        val saved = stems
+        stemsGroup.check(if (saved == 4 && model4File != null) 204 else 206)
+        stems = saved
+        showStems()
         loadInfo(ramGb)
         refresh()
     }
@@ -290,8 +338,9 @@ class MainActivity : Activity() {
     private fun refresh() {
         dlBtn.isEnabled = !busy
         pickModelBtn.isEnabled = !busy
+        pickModel4Btn.isEnabled = !busy
         pickSongBtn.isEnabled = !busy
-        goBtn.isEnabled = !busy && modelFile != null && songUri != null
+        goBtn.isEnabled = !busy && activeModel() != null && songUri != null
     }
 
     private fun setStatus(msg: String?) {
@@ -320,6 +369,28 @@ class MainActivity : Activity() {
         refresh()
     }
 
+    private fun setModel4(f: File, note: String) {
+        model4File = f
+        model4Txt.text = "${f.name} ($note)"
+        model4Tag.text = "siap"
+        use4Btn.isEnabled = true
+        refresh()
+    }
+
+    // Stems the separation will produce: 4 only when chosen and imported.
+    private fun activeStems() = if (stems == 4 && model4File != null) 4 else 6
+
+    private fun activeModel(): File? = if (activeStems() == 4) model4File else modelFile
+
+    private fun showStems() {
+        subTxt.text = if (activeStems() == 4) {
+            "Pisahkan lagu jadi 4 stem (Demucs htdemucs)"
+        } else {
+            "Pisahkan lagu jadi 6 stem (Demucs htdemucs_6s)"
+        }
+        if (::goBtn.isInitialized) refresh()
+    }
+
     private fun pick(type: String, req: Int) {
         val i = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(type)
         startActivityForResult(i, req)
@@ -332,6 +403,7 @@ class MainActivity : Activity() {
         if (resultCode != RESULT_OK || uri == null) return
         when (requestCode) {
             REQ_MODEL -> importModel(uri)
+            REQ_MODEL4 -> importModel(uri, four = true)
             REQ_SONG -> {
                 songUri = uri
                 songTxt.text = displayName(uri)
@@ -350,16 +422,17 @@ class MainActivity : Activity() {
 
     private fun hex(md: MessageDigest) = md.digest().joinToString("") { "%02x".format(it) }
 
-    private fun importModel(uri: Uri) {
+    private fun importModel(uri: Uri, four: Boolean = false) {
         if (busy) return
         busy = true
         refresh()
-        modelTxt.text = "Menyalin model…"
+        val txt = if (four) model4Txt else modelTxt
+        txt.text = "Menyalin model…"
         Thread {
             try {
                 val dir = File(filesDir, "model").apply { mkdirs() }
                 val part = File(dir, "model.part")
-                val dest = File(dir, MODEL_NAME)
+                val dest = File(dir, if (four) MODEL4_NAME else MODEL_NAME)
                 val md = MessageDigest.getInstance("SHA-256")
                 contentResolver.openInputStream(uri)!!.use { ins ->
                     FileOutputStream(part).use { os ->
@@ -374,10 +447,14 @@ class MainActivity : Activity() {
                 }
                 dest.delete()
                 if (!part.renameTo(dest)) throw IOException("Gagal menyimpan model")
-                val ok = hex(md) == MODEL_SHA
-                ui.post { setModel(dest, if (ok) "SHA-256 cocok" else "SHA-256 beda, tetap dicoba") }
+                if (four) {
+                    ui.post { setModel4(dest, "diimpor") }
+                } else {
+                    val ok = hex(md) == MODEL_SHA
+                    ui.post { setModel(dest, if (ok) "SHA-256 cocok" else "SHA-256 beda, tetap dicoba") }
+                }
             } catch (e: Exception) {
-                ui.post { modelTxt.text = "Gagal: ${e.message}" }
+                ui.post { txt.text = "Gagal: ${e.message}" }
             } finally {
                 busy = false
                 ui.post { refresh() }
@@ -471,7 +548,8 @@ class MainActivity : Activity() {
     }
 
     private fun startSeparation() {
-        val model = modelFile ?: return
+        val model = activeModel() ?: return
+        val useStems = activeStems()
         val uri = songUri ?: return
         if (busy) return
         busy = true
@@ -499,6 +577,12 @@ class MainActivity : Activity() {
             val outDir = File(filesDir, "out").apply { mkdirs() }
             try {
                 NativeEngine.loadModel(model.path)
+                val got = NativeEngine.modelSources()
+                if (got != useStems) throw IllegalStateException(
+                    "File model $useStems stem ternyata model $got stem. Impor file yang benar."
+                )
+                // Old stems (e.g. guitar/piano from a 6-stem run) must not show up.
+                outDir.listFiles()?.forEach { if (it.name.endsWith(".wav")) it.delete() }
 
                 report(0f, "Mendekode audio")
                 val dec = AudioDecoder.decodeToRawFloat(
@@ -521,6 +605,7 @@ class MainActivity : Activity() {
                 report(0.08f, "Memisahkan stem")
                 NativeEngine.separate(
                     prepared.path, outDir.path,
+                    selected = NativeEngine.SOURCES.take(useStems).toSet(),
                     threads = useThreads, gpu = useGpu,
                     listener = NativeEngine.ProgressListener { f, _ ->
                         sepFrac = f
@@ -529,7 +614,7 @@ class MainActivity : Activity() {
                     },
                 )
                 val secs = (SystemClock.elapsedRealtime() - t0) / 1000.0
-                val mode = (if (useGpu) "GPU" else "CPU") + ", $useThreads segmen"
+                val mode = (if (useGpu) "GPU" else "CPU") + ", $useThreads segmen, $useStems stem"
                 ui.post { showResults(outDir, "Selesai ${fmt(secs)} · $mode") }
             } catch (e: CancellationException) {
                 ui.post { setStatus("Dibatalkan.") }

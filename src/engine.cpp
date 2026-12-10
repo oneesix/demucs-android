@@ -269,8 +269,6 @@ std::string load_model(const std::string &path)
         }
         if (!loaded)
             return "The separation model could not be read.";
-        if (model->is_4sources)
-            return "The model file is the 4-source model, not the 6-source one.";
         sdgpu::clear_weights(); // the old model's weights, if any
         g_model = std::move(model);
         g_model_path = path;
@@ -290,6 +288,14 @@ bool model_loaded()
 {
     std::lock_guard<std::mutex> lk(g_model_mutex);
     return g_model != nullptr;
+}
+
+int model_sources()
+{
+    std::lock_guard<std::mutex> lk(g_model_mutex);
+    if (!g_model)
+        return 0;
+    return g_model->is_4sources ? 4 : kNumSources;
 }
 
 std::string prepare_input(const std::string &rawPath, int sampleRate,
@@ -534,6 +540,11 @@ SeparateResult separate(const std::string &preparedPath,
         res.error = "The separation model is not loaded.";
         return res;
     }
+    // A 4-source model (htdemucs) gives the first four of kSourceNames.
+    const int nsrc = model->is_4sources ? 4 : kNumSources;
+    std::array<bool, kNumSources> wr = opts.write;
+    for (int s = nsrc; s < kNumSources; ++s)
+        wr[s] = false;
 
     MappedFloats in(preparedPath);
     if (!in.ok())
@@ -604,13 +615,13 @@ SeparateResult separate(const std::string &preparedPath,
     std::array<WavWriter, kNumSources> writers;
     for (int s = 0; s < kNumSources; ++s)
     {
-        if (!opts.write[s])
+        if (!wr[s])
             continue;
         if (!writers[s].open(outDir + "/" + kSourceNames[s] + ".wav.part"))
         {
             res.error = "Could not create the stem files.";
             for (int t = 0; t < kNumSources; ++t)
-                if (opts.write[t])
+                if (wr[t])
                     writers[t].abandon();
             return res;
         }
@@ -652,7 +663,7 @@ SeparateResult separate(const std::string &preparedPath,
         const long nOut = n - skip;
         for (int s = 0; s < kNumSources && writeOk && nOut > 0; ++s)
         {
-            if (!opts.write[s])
+            if (!wr[s])
                 continue;
             lineL.resize(nOut);
             lineR.resize(nOut);
@@ -676,7 +687,7 @@ SeparateResult separate(const std::string &preparedPath,
     auto worker = [&]() {
         try
         {
-            demucscpp::demucs_segment_buffers buffers(2, SEG, kNumSources);
+            demucscpp::demucs_segment_buffers buffers(2, SEG, nsrc);
             demucscpp::stft_buffers stft_buf(buffers.padded_segment_samples);
             for (;;)
             {
@@ -713,7 +724,7 @@ SeparateResult separate(const std::string &preparedPath,
                 const long o = start - base;
                 for (int s = 0; s < kNumSources; ++s)
                 {
-                    if (!opts.write[s])
+                    if (!wr[s])
                         continue;
                     float *aL = acc[2 * s].data() + o, *aR = acc[2 * s + 1].data() + o;
                     for (int i = 0; i < len; ++i)
@@ -800,14 +811,14 @@ SeparateResult separate(const std::string &preparedPath,
     {
         res.cancelled = res.error.empty();
         for (int s = 0; s < kNumSources; ++s)
-            if (opts.write[s])
+            if (wr[s])
                 writers[s].abandon();
         return res;
     }
 
     for (int s = 0; s < kNumSources; ++s)
     {
-        if (!opts.write[s])
+        if (!wr[s])
             continue;
         res.rms[s] = writers[s].rms();
         const std::string part = writers[s].path();

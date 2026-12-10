@@ -38,6 +38,7 @@ object NativeEngine {
     ): DoubleArray
     @JvmStatic private external fun nativeComputeInfo(computeThreads: Int, gpu: Boolean): String
     @JvmStatic private external fun nativeCancel()
+    @JvmStatic private external fun nativeModelSources(): Int
 
     /**
      * Loads the weights once (no-op when the same file is already loaded):
@@ -89,4 +90,10 @@ object NativeEngine {
 
     /** Asks a running prepareInput() or separate() to stop. */
     fun cancel() = nativeCancel()
+
+    /**
+     * Sources of the loaded model: 6 (htdemucs_6s), 4 (htdemucs: the first
+     * four of [SOURCES]), or 0 when none is loaded.
+     */
+    fun modelSources(): Int = nativeModelSources()
 }

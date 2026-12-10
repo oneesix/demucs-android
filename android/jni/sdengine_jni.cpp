@@ -128,6 +128,8 @@ jstring nComputeInfo(JNIEnv *env, jclass, jint computeThreads, jboolean gpu)
 
 void nCancel(JNIEnv *, jclass) { sdengine::request_cancel(); }
 
+jint nModelSources(JNIEnv *, jclass) { return sdengine::model_sources(); }
+
 const JNINativeMethod kMethods[] = {
     {"nativeLoadModel", "(Ljava/lang/String;)Ljava/lang/String;", (void *)nLoadModel},
     {"nativePrepareInput",
@@ -139,6 +141,7 @@ const JNINativeMethod kMethods[] = {
      (void *)nSeparate},
     {"nativeComputeInfo", "(IZ)Ljava/lang/String;", (void *)nComputeInfo},
     {"nativeCancel", "()V", (void *)nCancel},
+    {"nativeModelSources", "()I", (void *)nModelSources},
 };
 } // namespace
 

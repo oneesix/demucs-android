@@ -62,6 +62,10 @@ struct SeparateResult
 std::string load_model(const std::string &path);
 bool model_loaded();
 
+// Sources of the loaded model: 6 (htdemucs_6s) or 4 (htdemucs: drums, bass,
+// other, vocals, the first four of kSourceNames). 0 when none is loaded.
+int model_sources();
+
 // Converts raw interleaved float32 PCM at any rate/channel count into the
 // engine's input format: interleaved stereo float32 at 44.1 kHz. Mono is
 // duplicated; more than two channels are folded to L/R. Returns "" on success.
