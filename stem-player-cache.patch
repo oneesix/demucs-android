@@ -1,0 +1,1498 @@
+diff --git a/app-test/README.md b/app-test/README.md
+index 1d85cdb..054964c 100644
+--- a/app-test/README.md
++++ b/app-test/README.md
+@@ -11,3 +11,18 @@ pick a song, download or pick the model, split it into 6 stems, play each stem.
+   `AudioDecoder.kt`, the `separate` call from `MainActivity.startSeparation`,
+   and the three CMake lines from `app/src/main/cpp/CMakeLists.txt`
+   (change the class name to your own package).
++
++## Player, cache and saved quality
++
++- **Player:** all stems play together through one `AudioTrack` (`StemMixer`), so
++  they stay in sync. One play/pause and one seek bar; each stem has M (mute),
++  S (solo) and a 0-150% volume. Preset chips: Original, no vocals, no drums...
++  (guitar and piano presets only show for 6-stem songs).
++- **Cache:** every finished song is kept in `files/cache/<id>/` with a
++  `meta.json`. Opening the same song with the same quality and model is instant
++  (no new separation). The quota (1-20 GB) deletes the least recently used
++  songs first. Delete one song or all of them from the cache card.
++- **Saved quality:** AAC 96k / 128k / 256k per stem (`.m4a`, Android's built-in
++  encoder) or lossless WAV. AAC stems are decoded to a temporary WAV when a song
++  is opened, and that temp folder is removed when the player closes.
++- Files: `StemMixer.kt`, `StemCache.kt`, `StemCodec.kt`, `WavFile.kt`.
+diff --git a/app-test/app/src/main/kotlin/com/androidemucs/stemtest/MainActivity.kt b/app-test/app/src/main/kotlin/com/androidemucs/stemtest/MainActivity.kt
+index 3ea359d..9f7c0cf 100644
+--- a/app-test/app/src/main/kotlin/com/androidemucs/stemtest/MainActivity.kt
++++ b/app-test/app/src/main/kotlin/com/androidemucs/stemtest/MainActivity.kt
+@@ -4,7 +4,6 @@ import android.app.Activity
+ import android.app.ActivityManager
+ import android.content.Intent
+ import android.graphics.drawable.GradientDrawable
+-import android.media.MediaPlayer
+ import android.net.Uri
+ import android.os.Bundle
+ import android.os.Handler
+@@ -17,11 +16,13 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+ import android.view.WindowManager
+ import android.widget.Button
++import android.widget.HorizontalScrollView
+ import android.widget.LinearLayout
+ import android.widget.ProgressBar
+ import android.widget.RadioButton
+ import android.widget.RadioGroup
+ import android.widget.ScrollView
++import android.widget.SeekBar
+ import android.widget.Switch
+ import android.widget.TextView
+ import android.widget.Toast
+@@ -32,6 +33,18 @@ import java.net.HttpURLConnection
+ import java.net.URL
+ import java.security.MessageDigest
+ import java.util.concurrent.CancellationException
++import java.util.concurrent.ExecutionException
++import java.util.concurrent.Executors
++import java.util.concurrent.atomic.AtomicInteger
++
++private class Quality(val label: String, val tag: String, val bitrate: Int)
++
++private val QUALITIES = listOf(
++    Quality("Hemat · AAC 96k (±11 MB per lagu 2:26)", "AAC 96k", 96_000),
++    Quality("Seimbang · AAC 128k (±14 MB)", "AAC 128k", 128_000),
++    Quality("Tinggi · AAC 256k (±28 MB)", "AAC 256k", 256_000),
++    Quality("Lossless · WAV (±155 MB)", "WAV", 0),
++)
+ 
+ class MainActivity : Activity() {
+     private companion object {
+@@ -44,6 +57,27 @@ class MainActivity : Activity() {
+         const val MODEL_URL =
+             "https://huggingface.co/adefossez/HTDemucs-6s/resolve/3c5ee475be622df764938de97e4281a7b07ffa58/5c90dfd2.safetensors"
+         const val MODEL_SHA = "d2a1745f0744721f6b8ca5bf469b67c651ea5ed1b52998cab033b2158609d411"
++
++        // Stem order in the player (a 4-stem song only has the first, second, third and last ones).
++        val ORDER = listOf("vocals", "drums", "bass", "guitar", "piano", "other")
++        val LABELS = mapOf(
++            "vocals" to "Vocals", "drums" to "Drums", "bass" to "Bass",
++            "guitar" to "Guitar", "piano" to "Piano", "other" to "Other",
++        )
++        val COLORS = mapOf(
++            "vocals" to 0xFFD97706.toInt(), "drums" to 0xFFDC2626.toInt(), "bass" to 0xFF7C3AED.toInt(),
++            "guitar" to 0xFF059669.toInt(), "piano" to 0xFF2563EB.toInt(), "other" to 0xFF6B7280.toInt(),
++        )
++        // Preset name to the stems it mutes. Presets that mute no stem of the song are hidden.
++        val PRESETS: List<Pair<String, List<String>>> = listOf(
++            "Original" to emptyList(),
++            "Tanpa vokal" to listOf("vocals"),
++            "Tanpa drum" to listOf("drums"),
++            "Tanpa bass" to listOf("bass"),
++            "Tanpa gitar" to listOf("guitar"),
++            "Tanpa piano" to listOf("piano"),
++            "Hanya vokal" to listOf("drums", "bass", "guitar", "piano", "other"),
++        )
+     }
+ 
+     private val ui = Handler(Looper.getMainLooper())
+@@ -89,13 +123,44 @@ class MainActivity : Activity() {
+     private lateinit var pBar: ProgressBar
+     private lateinit var pElapsed: TextView
+     private lateinit var pEta: TextView
+-    private lateinit var resCard: LinearLayout
+-    private lateinit var resTime: TextView
+-    private lateinit var stemsBox: LinearLayout
++    private lateinit var cache: StemCache
++    private var quality = 1
++    private var quotaGb = 5
++    private var songName = ""
++    private var songSize = 0L
+ 
+-    private val players = HashMap<String, MediaPlayer>()
+-    private val playBtns = HashMap<String, Button>()
+-    private val playBars = HashMap<String, ProgressBar>()
++    private lateinit var playerCard: LinearLayout
++    private lateinit var playerTitle: TextView
++    private lateinit var playerInfo: TextView
++    private lateinit var playBtn: Button
++    private lateinit var posBar: SeekBar
++    private lateinit var curTxt: TextView
++    private lateinit var durTxt: TextView
++    private lateinit var chipRow: LinearLayout
++    private lateinit var stemRows: LinearLayout
++    private lateinit var quotaTxt: TextView
++    private lateinit var quotaBar: SeekBar
++    private lateinit var cacheSummary: TextView
++    private lateinit var clearBtn: Button
++    private lateinit var cacheList: LinearLayout
++
++    private var mixer: StemMixer? = null
++    private var currentId: String? = null
++    private var names: List<String> = emptyList() // stems of the song in the player
++    private var vol = IntArray(0)
++    private var mute = BooleanArray(0)
++    private var solo = BooleanArray(0)
++    private var visiblePresets: List<Pair<String, List<String>>> = emptyList()
++    private var presetIdx = 0
++    private var dragging = false
++    private val chipBtns = ArrayList<Button>()
++    private val muteBtns = ArrayList<Button>()
++    private val soloBtns = ArrayList<Button>()
++    private val pctTxts = ArrayList<TextView>()
++    private val volBars = ArrayList<SeekBar>()
++    private val rowViews = ArrayList<View>()
++    private val levelBars = ArrayList<ProgressBar>()
++    private val normalText: Int by lazy { TextView(this).currentTextColor }
+ 
+     private val ticker = object : Runnable {
+         override fun run() {
+@@ -108,15 +173,17 @@ class MainActivity : Activity() {
+ 
+     private val playTicker = object : Runnable {
+         override fun run() {
+-            var any = false
+-            for ((name, mp) in players) {
+-                if (mp.isPlaying) {
+-                    any = true
+-                    val d = mp.duration
+-                    if (d > 0) playBars[name]?.progress = (mp.currentPosition.toLong() * 1000 / d).toInt()
+-                }
++            val m = mixer ?: return
++            val p = m.positionMs
++            if (!dragging) {
++                posBar.progress = p.toInt()
++                curTxt.text = fmt(p / 1000.0)
+             }
+-            if (any) ui.postDelayed(this, 200)
++            playBtn.text = if (m.isPlaying) "⏸" else "▶"
++            for (i in levelBars.indices) {
++                if (i < m.levels.size) levelBars[i].progress = (m.levels[i] * 100).toInt().coerceIn(0, 100)
++            }
++            ui.postDelayed(this, 200)
+         }
+     }
+ 
+@@ -133,6 +200,9 @@ class MainActivity : Activity() {
+         threads = prefs.getInt("threads", defThreads).coerceIn(1, 3)
+         gpu = prefs.getBoolean("gpu", true)
+         stems = if (prefs.getInt("stems", 6) == 4) 4 else 6
++        cache = StemCache(this)
++        quality = prefs.getInt("quality", 1).coerceIn(0, QUALITIES.size - 1)
++        quotaGb = prefs.getInt("quotaGb", 5).coerceIn(1, 20)
+ 
+         val root = LinearLayout(this).apply {
+             orientation = LinearLayout.VERTICAL
+@@ -273,20 +343,11 @@ class MainActivity : Activity() {
+         })
+         root.addView(progCard)
+ 
+-        // Result card
+-        resCard = card("")
+-        resCard.visibility = View.GONE
+-        val rRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+-        rRow.addView(TextView(this).apply {
+-            text = "Hasil"
+-            setTypeface(typeface, android.graphics.Typeface.BOLD)
+-        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+-        resTime = muted("")
+-        rRow.addView(resTime)
+-        resCard.addView(rRow)
+-        stemsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+-        resCard.addView(stemsBox)
+-        root.addView(resCard)
++        // Player and cache
++        playerCard = buildPlayerCard()
++        playerCard.visibility = View.GONE
++        root.addView(playerCard)
++        root.addView(buildCacheCard())
+ 
+         val existing = File(File(filesDir, "model"), MODEL_NAME)
+         if (existing.isFile && existing.length() > 1_000_000) setModel(existing, "tersimpan")
+@@ -298,13 +359,24 @@ class MainActivity : Activity() {
+         stems = saved
+         showStems()
+         loadInfo(ramGb)
++        Thread { cache.cleanTmp() }.start()
++        refreshCache()
+         refresh()
+     }
+ 
+     override fun onDestroy() {
+         super.onDestroy()
+         ui.removeCallbacksAndMessages(null)
+-        stopAllPlayers()
++        stopPlayer()
++    }
++
++    override fun onStop() {
++        super.onStop()
++        // No foreground service yet: pause instead of being killed in the background.
++        if (mixer?.isPlaying == true) {
++            mixer?.pause()
++            playBtn.text = "▶"
++        }
+     }
+ 
+     // ---------- small UI helpers ----------
+@@ -406,7 +478,9 @@ class MainActivity : Activity() {
+             REQ_MODEL4 -> importModel(uri, four = true)
+             REQ_SONG -> {
+                 songUri = uri
+-                songTxt.text = displayName(uri)
++                songName = displayName(uri)
++                songSize = querySize(uri)
++                songTxt.text = songName
+                 songTxt.setTextColor(modelTxt.textColors)
+                 refresh()
+             }
+@@ -420,6 +494,13 @@ class MainActivity : Activity() {
+         return uri.lastPathSegment ?: "lagu"
+     }
+ 
++    private fun querySize(uri: Uri): Long {
++        contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
++            if (c.moveToFirst() && !c.isNull(0)) return c.getLong(0)
++        }
++        return 0L
++    }
++
+     private fun hex(md: MessageDigest) = md.digest().joinToString("") { "%02x".format(it) }
+ 
+     private fun importModel(uri: Uri, four: Boolean = false) {
+@@ -547,17 +628,34 @@ class MainActivity : Activity() {
+         ui.post { render() }
+     }
+ 
++    private fun fmtMb(bytes: Long) = "%.1f MB".format(bytes / 1e6)
++
++    private fun ago(t: Long): String {
++        val m = (System.currentTimeMillis() - t) / 60000
++        return when {
++            m < 1 -> "baru saja"
++            m < 60 -> "$m menit lalu"
++            m < 1440 -> "${m / 60} jam lalu"
++            else -> "${m / 1440} hari lalu"
++        }
++    }
++
+     private fun startSeparation() {
+         val model = activeModel() ?: return
+         val useStems = activeStems()
+         val uri = songUri ?: return
+         if (busy) return
++        val useQuality = quality
++        val id = cache.makeId(songName, songSize, useQuality, useStems)
++        if (cache.has(id)) {
++            openEntry(id, "Sudah ada di cache (${QUALITIES[useQuality].tag}). Dibuka tanpa proses ulang.")
++            return
++        }
+         busy = true
+         running = true
+         cancelled = false
+-        stopAllPlayers()
++        stopPlayer()
+         setStatus(null)
+-        resCard.visibility = View.GONE
+         progCard.visibility = View.VISIBLE
+         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+         t0 = SystemClock.elapsedRealtime()
+@@ -571,10 +669,14 @@ class MainActivity : Activity() {
+ 
+         val useThreads = threads
+         val useGpu = gpu
++        val bitrate = QUALITIES[useQuality].bitrate
++        val title = songName.substringBeforeLast('.', songName)
++        val quotaBytes = quotaGb * 1_000_000_000L
+         Thread {
+             val raw = File(cacheDir, "raw.f32")
+             val prepared = File(cacheDir, "prepared.f32")
+             val outDir = File(filesDir, "out").apply { mkdirs() }
++            val tmp = cache.tmpDir(id)
+             try {
+                 NativeEngine.loadModel(model.path)
+                 val got = NativeEngine.modelSources()
+@@ -609,13 +711,46 @@ class MainActivity : Activity() {
+                     threads = useThreads, gpu = useGpu,
+                     listener = NativeEngine.ProgressListener { f, _ ->
+                         sepFrac = f
+-                        report(0.08f + f * 0.92f, "Memisahkan stem")
++                        report(0.08f + f * 0.82f, "Memisahkan stem")
+                         !cancelled
+                     },
+                 )
+-                val secs = (SystemClock.elapsedRealtime() - t0) / 1000.0
++                val sepSecs = (SystemClock.elapsedRealtime() - t0) / 1000.0
++
++                // Keep the result in the cache, as AAC or as the WAV files themselves.
++                val tc = SystemClock.elapsedRealtime()
++                tmp.deleteRecursively()
++                tmp.mkdirs()
++                val stemNames = ORDER.filter { File(outDir, "$it.wav").isFile }
++                if (stemNames.isEmpty()) throw IllegalStateException("Engine tidak menghasilkan stem")
++                if (bitrate == 0) {
++                    report(0.95f, "Menyimpan stem")
++                    for (n in stemNames) {
++                        val src = File(outDir, "$n.wav")
++                        val dst = File(tmp, "$n.wav")
++                        if (!src.renameTo(dst)) {
++                            src.copyTo(dst, overwrite = true)
++                            src.delete()
++                        }
++                    }
++                } else {
++                    compress(stemNames, outDir, tmp, bitrate)
++                }
++                val compSecs = (SystemClock.elapsedRealtime() - tc) / 1000.0
++                cache.writeMeta(tmp, title, useQuality, useStems, sepSecs, dec.seconds)
++                cache.dir(id).deleteRecursively()
++                if (!tmp.renameTo(cache.dir(id))) throw IOException("Gagal menyimpan ke cache")
++                cache.evict(quotaBytes, id)
++
++                report(0.99f, "Menyiapkan pemutar")
++                val (entry, files) = loadForPlayback(id) { n, total ->
++                    report(0.99f, "Menyiapkan stem $n/$total")
++                }
++                cache.touch(id)
+                 val mode = (if (useGpu) "GPU" else "CPU") + ", $useThreads segmen, $useStems stem"
+-                ui.post { showResults(outDir, "Selesai ${fmt(secs)} · $mode") }
++                val info = "Proses ${fmt(sepSecs)} · simpan ${fmt(compSecs)} · $mode · " +
++                    "${QUALITIES[useQuality].tag}, ${fmtMb(entry.bytes)}"
++                ui.post { showPlayer(entry, files, info) }
+             } catch (e: CancellationException) {
+                 ui.post { setStatus("Dibatalkan.") }
+             } catch (e: Throwable) {
+@@ -623,86 +758,481 @@ class MainActivity : Activity() {
+             } finally {
+                 raw.delete()
+                 prepared.delete()
++                outDir.listFiles()?.forEach {
++                    if (it.name.endsWith(".wav") || it.name.endsWith(".part")) it.delete()
++                }
++                tmp.deleteRecursively()
+                 running = false
+                 busy = false
+                 ui.post {
+                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                     progCard.visibility = View.GONE
+                     refresh()
++                    refreshCache()
++                }
++            }
++        }.start()
++    }
++
++    /** Encodes each stem WAV in [from] to an .m4a in [to], three at a time. */
++    private fun compress(stemNames: List<String>, from: File, to: File, bitrate: Int) {
++        val pool = Executors.newFixedThreadPool(3)
++        val done = AtomicInteger(0)
++        try {
++            val jobs = stemNames.map { n ->
++                pool.submit(Runnable {
++                    StemCodec.encodeAac(File(from, "$n.wav"), File(to, "$n.m4a"), bitrate) { cancelled }
++                    val d = done.incrementAndGet()
++                    report(0.90f + d.toFloat() / stemNames.size * 0.08f, "Mengompres stem $d/${stemNames.size}")
++                })
++            }
++            for (j in jobs) {
++                try {
++                    j.get()
++                } catch (e: ExecutionException) {
++                    throw e.cause ?: e
++                }
++            }
++        } finally {
++            pool.shutdownNow()
++        }
++    }
++
++    // ---------- opening a cached song ----------
++
++    /** Blocking. Returns the entry and one playable WAV per stem (AAC is decoded to a temp folder). */
++    private fun loadForPlayback(id: String, onStep: (Int, Int) -> Unit): Pair<CacheEntry, List<File>> {
++        val e = cache.list().firstOrNull { it.id == id }
++            ?: throw IllegalStateException("Lagu tidak ada di cache")
++        val avail = ORDER.filter { File(e.dir, "$it.wav").isFile || File(e.dir, "$it.m4a").isFile }
++        if (avail.isEmpty()) throw IllegalStateException("File stem tidak ditemukan")
++        val playDir = File(cacheDir, "play").apply {
++            deleteRecursively()
++            mkdirs()
++        }
++        val files = ArrayList<File>()
++        for ((i, n) in avail.withIndex()) {
++            val wav = File(e.dir, "$n.wav")
++            if (wav.isFile) {
++                files.add(wav)
++                continue
++            }
++            onStep(i + 1, avail.size)
++            val out = File(playDir, "$n.wav")
++            StemCodec.decodeToWav(File(e.dir, "$n.m4a"), out) { false }
++            files.add(out)
++        }
++        return Pair(e, files)
++    }
++
++    private fun openEntry(id: String, note: String? = null) {
++        if (busy) return
++        busy = true
++        refresh()
++        stopPlayer()
++        setStatus("Menyiapkan stem…")
++        Thread {
++            try {
++                val (e, files) = loadForPlayback(id) { n, total ->
++                    ui.post { setStatus("Menyiapkan stem $n/$total…") }
++                }
++                cache.touch(id)
++                val info = "Dari cache · diproses ${fmt(e.procSec)} · ${e.stems} stem · " +
++                    "${QUALITIES[e.quality.coerceIn(0, QUALITIES.size - 1)].tag}, ${fmtMb(e.bytes)}"
++                ui.post {
++                    setStatus(note)
++                    showPlayer(e, files, info)
++                }
++            } catch (t: Throwable) {
++                ui.post { setStatus("Gagal membuka: ${t.message ?: t.javaClass.simpleName}") }
++            } finally {
++                busy = false
++                ui.post {
++                    refresh()
++                    refreshCache()
+                 }
+             }
+         }.start()
+     }
+ 
+-    // ---------- results and playback ----------
++    // ---------- player ----------
++
++    private fun smallBtn(t: String) = Button(this).apply {
++        text = t
++        isAllCaps = false
++        minWidth = 0
++        minimumWidth = 0
++        minHeight = 0
++        minimumHeight = 0
++        setPadding(dp(12), dp(6), dp(12), dp(6))
++    }
++
++    private fun styleToggle(b: Button, on: Boolean, color: Int) {
++        b.setBackgroundColor(if (on) color else 0x22888888)
++        b.setTextColor(if (on) 0xFFFFFFFF.toInt() else normalText)
++    }
++
++    private fun styleChip(b: Button, on: Boolean) {
++        b.background = GradientDrawable().apply {
++            cornerRadius = dp(20).toFloat()
++            setColor(if (on) 0xFF5B5BD6.toInt() else 0x22888888)
++        }
++        b.setTextColor(if (on) 0xFFFFFFFF.toInt() else normalText)
++    }
++
++    private fun buildPlayerCard(): LinearLayout {
++        val c = card("PLAYER STEM")
++        playerTitle = TextView(this).apply {
++            textSize = 16f
++            setTypeface(typeface, android.graphics.Typeface.BOLD)
++        }
++        playerInfo = muted("")
++        c.addView(playerTitle)
++        c.addView(playerInfo)
++
++        val tr = LinearLayout(this).apply {
++            orientation = LinearLayout.HORIZONTAL
++            gravity = Gravity.CENTER_VERTICAL
++            setPadding(0, dp(8), 0, dp(4))
++        }
++        playBtn = Button(this).apply {
++            text = "▶"
++            textSize = 20f
++            setOnClickListener { togglePlay() }
++        }
++        val mid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
++        posBar = SeekBar(this).apply {
++            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
++                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
++                    if (fromUser) curTxt.text = fmt(p / 1000.0)
++                }
++
++                override fun onStartTrackingTouch(sb: SeekBar?) {
++                    dragging = true
++                }
++
++                override fun onStopTrackingTouch(sb: SeekBar?) {
++                    dragging = false
++                    mixer?.seekToMs((sb?.progress ?: 0).toLong())
++                }
++            })
++        }
++        val tt = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
++        curTxt = muted("0:00")
++        durTxt = muted("0:00").apply { gravity = Gravity.END }
++        tt.addView(curTxt, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
++        tt.addView(durTxt, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
++        mid.addView(posBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
++        mid.addView(tt)
++        tr.addView(playBtn, LinearLayout.LayoutParams(dp(64), WRAP_CONTENT))
++        tr.addView(mid, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
++        c.addView(tr)
++
++        val hs = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
++        chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
++        hs.addView(chipRow)
++        c.addView(hs)
++
++        stemRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
++        c.addView(stemRows)
++        return c
++    }
++
++    private fun buildChips() {
++        chipRow.removeAllViews()
++        chipBtns.clear()
++        visiblePresets = PRESETS.filter { (_, mset) -> mset.isEmpty() || mset.any { it in names } }
++        for ((k, p) in visiblePresets.withIndex()) {
++            val b = smallBtn(p.first).apply { setOnClickListener { applyPreset(k) } }
++            chipRow.addView(b, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = dp(8) })
++            chipBtns.add(b)
++        }
++    }
+ 
+-    private fun showResults(outDir: File, summary: String) {
+-        resTime.text = summary
+-        stemsBox.removeAllViews()
+-        playBtns.clear()
+-        playBars.clear()
+-        for (name in NativeEngine.SOURCES) {
+-            val f = File(outDir, "$name.wav")
+-            if (!f.isFile) continue
++    private fun buildStemRows() {
++        stemRows.removeAllViews()
++        muteBtns.clear()
++        soloBtns.clear()
++        pctTxts.clear()
++        volBars.clear()
++        rowViews.clear()
++        levelBars.clear()
++        for ((i, n) in names.withIndex()) {
+             val row = LinearLayout(this).apply {
++                orientation = LinearLayout.VERTICAL
++                setPadding(0, dp(10), 0, 0)
++            }
++            val top = LinearLayout(this).apply {
+                 orientation = LinearLayout.HORIZONTAL
+                 gravity = Gravity.CENTER_VERTICAL
+-                setPadding(0, dp(6), 0, dp(6))
+             }
+-            val btn = Button(this).apply {
+-                text = "▶"
+-                setOnClickListener { toggle(name, f) }
++            val dot = View(this).apply {
++                background = GradientDrawable().apply {
++                    cornerRadius = dp(4).toFloat()
++                    setColor(COLORS[n] ?: 0xFF6B7280.toInt())
++                }
+             }
+-            val mid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+-            mid.addView(TextView(this).apply { text = name.replaceFirstChar { it.uppercase() } })
+-            val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000 }
+-            mid.addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, dp(8)))
+-            row.addView(btn, LinearLayout.LayoutParams(dp(64), WRAP_CONTENT))
+-            row.addView(mid, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(8) })
+-            row.addView(muted("%.1f MB".format(f.length() / 1e6)).apply { setPadding(dp(8), 0, 0, 0) })
+-            stemsBox.addView(row)
+-            playBtns[name] = btn
+-            playBars[name] = bar
+-        }
+-        resCard.visibility = View.VISIBLE
+-    }
+-
+-    private fun toggle(name: String, file: File) {
+-        val btn = playBtns[name] ?: return
+-        var mp = players[name]
+-        if (mp == null) {
+-            mp = MediaPlayer()
+-            try {
+-                mp.setDataSource(file.path)
+-                mp.prepare()
+-            } catch (e: Exception) {
+-                mp.release()
+-                Toast.makeText(this, "Gagal memutar: ${e.message}", Toast.LENGTH_SHORT).show()
+-                return
++            top.addView(dot, LinearLayout.LayoutParams(dp(12), dp(12)).apply { rightMargin = dp(8) })
++            top.addView(TextView(this).apply {
++                text = LABELS[n] ?: n
++                setTypeface(typeface, android.graphics.Typeface.BOLD)
++            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
++            val mBtn = smallBtn("M").apply { setOnClickListener { mute[i] = !mute[i]; manualChange() } }
++            val sBtn = smallBtn("S").apply { setOnClickListener { solo[i] = !solo[i]; manualChange() } }
++            val pct = muted("100%").apply {
++                gravity = Gravity.END
++                minWidth = dp(52)
+             }
+-            mp.setOnCompletionListener {
+-                it.seekTo(0)
+-                btn.text = "▶"
+-                playBars[name]?.progress = 0
++            top.addView(mBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(6) })
++            top.addView(sBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(6) })
++            top.addView(pct)
++            val bar = SeekBar(this).apply {
++                max = 150
++                progress = 100
++                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
++                    override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
++                        if (fromUser) {
++                            vol[i] = p
++                            manualChange()
++                        }
++                    }
++
++                    override fun onStartTrackingTouch(sb: SeekBar?) {}
++
++                    override fun onStopTrackingTouch(sb: SeekBar?) {}
++                })
+             }
+-            players[name] = mp
++            val lv = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
++            row.addView(top)
++            row.addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
++            row.addView(lv, LinearLayout.LayoutParams(MATCH_PARENT, dp(4)))
++            stemRows.addView(row)
++            muteBtns.add(mBtn)
++            soloBtns.add(sBtn)
++            pctTxts.add(pct)
++            volBars.add(bar)
++            rowViews.add(row)
++            levelBars.add(lv)
++        }
++    }
++
++    private fun syncViews() {
++        val anySolo = solo.any { it }
++        for (i in names.indices) {
++            if (volBars[i].progress != vol[i]) volBars[i].progress = vol[i]
++            pctTxts[i].text = "${vol[i]}%"
++            styleToggle(muteBtns[i], mute[i], 0xFFDC2626.toInt())
++            styleToggle(soloBtns[i], solo[i], 0xFFCA8A04.toInt())
++            rowViews[i].alpha = if (!mute[i] && (!anySolo || solo[i])) 1f else 0.45f
++        }
++        for ((k, b) in chipBtns.withIndex()) styleChip(b, k == presetIdx)
++    }
++
++    private fun manualChange() {
++        presetIdx = -1
++        syncViews()
++        mixer?.setMix(vol, mute, solo)
++    }
++
++    private fun applyPreset(k: Int) {
++        val mset = visiblePresets[k].second
++        for (i in names.indices) {
++            vol[i] = 100
++            solo[i] = false
++            mute[i] = names[i] in mset
+         }
+-        if (mp.isPlaying) {
+-            mp.pause()
+-            btn.text = "▶"
++        presetIdx = k
++        syncViews()
++        mixer?.setMix(vol, mute, solo)
++    }
++
++    private fun togglePlay() {
++        val m = mixer ?: return
++        if (m.isPlaying) {
++            m.pause()
++            playBtn.text = "▶"
+         } else {
+-            mp.start()
+-            btn.text = "⏸"
+-            ui.removeCallbacks(playTicker)
+-            ui.post(playTicker)
++            m.play()
++            playBtn.text = "⏸"
+         }
+     }
+ 
+-    private fun stopAllPlayers() {
++    private fun onTrackEnded() {
++        playBtn.text = "▶"
++        posBar.progress = 0
++        curTxt.text = "0:00"
++    }
++
++    private fun showPlayer(e: CacheEntry, files: List<File>, summary: String) {
++        releaseMixer()
++        val m = try {
++            StemMixer(files)
++        } catch (ex: Throwable) {
++            setStatus("Gagal membuka stem: ${ex.message ?: ex.javaClass.simpleName}")
++            return
++        }
++        mixer = m
++        currentId = e.id
++        names = files.map { it.nameWithoutExtension }
++        vol = IntArray(names.size) { 100 }
++        mute = BooleanArray(names.size)
++        solo = BooleanArray(names.size)
++        m.onEnded = { ui.post { onTrackEnded() } }
++        m.onError = { msg -> ui.post { setStatus("Player error: $msg") } }
++        buildStemRows()
++        buildChips()
++        applyPreset(0)
++        playerTitle.text = e.title
++        playerInfo.text = summary
++        posBar.max = m.durationMs.toInt()
++        posBar.progress = 0
++        curTxt.text = "0:00"
++        durTxt.text = fmt(m.durationMs / 1000.0)
++        playBtn.text = "▶"
++        playerCard.visibility = View.VISIBLE
+         ui.removeCallbacks(playTicker)
+-        for (mp in players.values) {
+-            try { mp.release() } catch (_: Exception) {}
++        ui.post(playTicker)
++    }
++
++    private fun releaseMixer() {
++        ui.removeCallbacks(playTicker)
++        mixer?.release()
++        mixer = null
++        currentId = null
++    }
++
++    private fun stopPlayer() {
++        releaseMixer()
++        File(cacheDir, "play").deleteRecursively()
++        if (::playerCard.isInitialized) playerCard.visibility = View.GONE
++    }
++
++    // ---------- cache screen ----------
++
++    private fun buildCacheCard(): LinearLayout {
++        val c = card("CACHE STEM")
++        c.addView(muted("Kualitas simpan (hasil lama tidak berubah)"))
++        val qg = RadioGroup(this)
++        for ((i, q) in QUALITIES.withIndex()) {
++            qg.addView(RadioButton(this).apply {
++                id = 300 + i
++                text = q.label
++            })
++        }
++        qg.check(300 + quality)
++        qg.setOnCheckedChangeListener { _, id ->
++            quality = id - 300
++            prefs.edit().putInt("quality", quality).apply()
++        }
++        c.addView(qg)
++
++        quotaTxt = TextView(this).apply {
++            setPadding(0, dp(8), 0, 0)
++            text = "Kuota cache: $quotaGb GB"
++        }
++        c.addView(quotaTxt)
++        quotaBar = SeekBar(this).apply {
++            max = 19
++            progress = quotaGb - 1
++            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
++                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
++                    if (fromUser) {
++                        quotaGb = p + 1
++                        quotaTxt.text = "Kuota cache: $quotaGb GB"
++                    }
++                }
++
++                override fun onStartTrackingTouch(sb: SeekBar?) {}
++
++                override fun onStopTrackingTouch(sb: SeekBar?) {
++                    prefs.edit().putInt("quotaGb", quotaGb).apply()
++                    val q = quotaGb * 1_000_000_000L
++                    val keep = currentId
++                    Thread {
++                        cache.evict(q, keep)
++                        ui.post { refreshCache() }
++                    }.start()
++                }
++            })
++        }
++        c.addView(quotaBar)
++        c.addView(muted("Kalau penuh, lagu paling lama otomatis dihapus."))
++
++        val sRow = LinearLayout(this).apply {
++            orientation = LinearLayout.HORIZONTAL
++            gravity = Gravity.CENTER_VERTICAL
++            setPadding(0, dp(10), 0, 0)
++        }
++        cacheSummary = TextView(this).apply { setTypeface(typeface, android.graphics.Typeface.BOLD) }
++        clearBtn = Button(this).apply {
++            text = "Hapus semua"
++            setOnClickListener { clearAll() }
++        }
++        sRow.addView(cacheSummary, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
++        sRow.addView(clearBtn)
++        c.addView(sRow)
++        cacheList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
++        c.addView(cacheList)
++        return c
++    }
++
++    private fun refreshCache() {
++        Thread {
++            val list = cache.list()
++            ui.post { drawCache(list) }
++        }.start()
++    }
++
++    private fun drawCache(list: List<CacheEntry>) {
++        cacheSummary.text = "${list.size} lagu · ${fmtMb(list.sumOf { it.bytes })}"
++        clearBtn.isEnabled = list.isNotEmpty()
++        cacheList.removeAllViews()
++        for (e in list) {
++            val box = LinearLayout(this).apply {
++                orientation = LinearLayout.VERTICAL
++                setPadding(0, dp(12), 0, 0)
++            }
++            val r1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
++            r1.addView(TextView(this).apply {
++                text = e.title
++                setTypeface(typeface, android.graphics.Typeface.BOLD)
++            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
++            r1.addView(muted(fmtMb(e.bytes)))
++            box.addView(r1)
++            val tag = QUALITIES[e.quality.coerceIn(0, QUALITIES.size - 1)].tag
++            box.addView(muted("${ago(e.lastUsed)} · $tag · ${e.stems} stem · diproses ${fmt(e.procSec)}"))
++            val br = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
++            br.addView(Button(this).apply {
++                text = "Buka"
++                setOnClickListener { openEntry(e.id) }
++            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
++            br.addView(Button(this).apply {
++                text = "Hapus"
++                setOnClickListener { deleteEntry(e.id) }
++            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
++            box.addView(br)
++            cacheList.addView(box)
+         }
+-        players.clear()
++    }
++
++    private fun deleteEntry(id: String) {
++        if (busy) return
++        if (id == currentId) stopPlayer()
++        Thread {
++            cache.delete(id)
++            ui.post { refreshCache() }
++        }.start()
++    }
++
++    private fun clearAll() {
++        if (busy) return
++        stopPlayer()
++        Thread {
++            cache.clear()
++            ui.post {
++                setStatus("Semua cache dihapus.")
++                refreshCache()
++            }
++        }.start()
+     }
+ }
+diff --git a/app-test/app/src/main/kotlin/com/androidemucs/stemtest/StemCache.kt b/app-test/app/src/main/kotlin/com/androidemucs/stemtest/StemCache.kt
+new file mode 100644
+index 0000000..7b55532
+--- /dev/null
++++ b/app-test/app/src/main/kotlin/com/androidemucs/stemtest/StemCache.kt
+@@ -0,0 +1,118 @@
++package com.androidemucs.stemtest
++
++import android.content.Context
++import org.json.JSONObject
++import java.io.File
++import java.security.MessageDigest
++
++class CacheEntry(
++    val id: String,
++    val dir: File,
++    val title: String,
++    val quality: Int,
++    val stems: Int,
++    val bytes: Long,
++    val createdAt: Long,
++    val lastUsed: Long,
++    val procSec: Double,
++    val durationSec: Double,
++)
++
++/**
++ * Separated songs kept on disk: one folder per song+quality+model with the stem
++ * files and a meta.json. Folders ending in ".tmp" are unfinished and ignored.
++ */
++class StemCache(context: Context) {
++    private val root = File(context.filesDir, "cache").apply { mkdirs() }
++
++    fun dir(id: String) = File(root, id)
++
++    fun tmpDir(id: String) = File(root, "$id.tmp")
++
++    fun has(id: String) = File(dir(id), "meta.json").isFile
++
++    fun makeId(name: String, size: Long, quality: Int, stems: Int): String {
++        val md = MessageDigest.getInstance("SHA-1")
++        val h = md.digest("$name|$size".toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
++        return "${h.take(12)}_q${quality}_s$stems"
++    }
++
++    private fun dirSize(d: File): Long = (d.listFiles() ?: emptyArray()).sumOf { if (it.isFile) it.length() else 0L }
++
++    private fun read(d: File): CacheEntry? = try {
++        val j = JSONObject(File(d, "meta.json").readText())
++        CacheEntry(
++            id = d.name,
++            dir = d,
++            title = j.getString("title"),
++            quality = j.getInt("quality"),
++            stems = j.optInt("stems", 6),
++            bytes = dirSize(d),
++            createdAt = j.getLong("createdAt"),
++            lastUsed = j.getLong("lastUsed"),
++            procSec = j.optDouble("procSec", 0.0),
++            durationSec = j.optDouble("durationSec", 0.0),
++        )
++    } catch (e: Exception) {
++        null
++    }
++
++    /** Newest used first. */
++    fun list(): List<CacheEntry> =
++        (root.listFiles() ?: emptyArray())
++            .filter { it.isDirectory && !it.name.endsWith(".tmp") }
++            .mapNotNull { read(it) }
++            .sortedByDescending { it.lastUsed }
++
++    fun writeMeta(dir: File, title: String, quality: Int, stems: Int, procSec: Double, durationSec: Double) {
++        val now = System.currentTimeMillis()
++        val j = JSONObject()
++            .put("title", title)
++            .put("quality", quality)
++            .put("stems", stems)
++            .put("createdAt", now)
++            .put("lastUsed", now)
++            .put("procSec", procSec)
++            .put("durationSec", durationSec)
++        File(dir, "meta.json").writeText(j.toString())
++    }
++
++    fun touch(id: String) {
++        try {
++            val f = File(dir(id), "meta.json")
++            val j = JSONObject(f.readText())
++            j.put("lastUsed", System.currentTimeMillis())
++            f.writeText(j.toString())
++        } catch (_: Exception) {
++        }
++    }
++
++    fun delete(id: String) {
++        dir(id).deleteRecursively()
++    }
++
++    fun clear() {
++        (root.listFiles() ?: emptyArray()).forEach { it.deleteRecursively() }
++    }
++
++    fun cleanTmp() {
++        (root.listFiles() ?: emptyArray()).filter { it.name.endsWith(".tmp") }.forEach { it.deleteRecursively() }
++    }
++
++    fun total(): Long = list().sumOf { it.bytes }
++
++    /** Deletes the least recently used songs until the cache fits in [quotaBytes]. [keepId] is never deleted. */
++    fun evict(quotaBytes: Long, keepId: String?): Int {
++        val entries = list().sortedBy { it.lastUsed }
++        var total = entries.sumOf { it.bytes }
++        var removed = 0
++        for (e in entries) {
++            if (total <= quotaBytes) break
++            if (e.id == keepId) continue
++            e.dir.deleteRecursively()
++            total -= e.bytes
++            removed++
++        }
++        return removed
++    }
++}
+diff --git a/app-test/app/src/main/kotlin/com/androidemucs/stemtest/StemCodec.kt b/app-test/app/src/main/kotlin/com/androidemucs/stemtest/StemCodec.kt
+new file mode 100644
+index 0000000..5ba02b5
+--- /dev/null
++++ b/app-test/app/src/main/kotlin/com/androidemucs/stemtest/StemCodec.kt
+@@ -0,0 +1,203 @@
++package com.androidemucs.stemtest
++
++import android.media.AudioFormat
++import android.media.MediaCodec
++import android.media.MediaCodecInfo
++import android.media.MediaExtractor
++import android.media.MediaFormat
++import android.media.MediaMuxer
++import java.io.BufferedOutputStream
++import java.io.File
++import java.io.FileOutputStream
++import java.io.RandomAccessFile
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++import java.util.concurrent.CancellationException
++import kotlin.math.min
++
++/** Stem files <-> compressed AAC (.m4a), using only the codecs built into Android. */
++object StemCodec {
++    private const val RATE = 44100
++
++    private fun wavHeader(dataBytes: Long, rate: Int, ch: Int): ByteArray {
++        val b = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
++        b.put("RIFF".toByteArray(Charsets.US_ASCII))
++        b.putInt((36 + dataBytes).toInt())
++        b.put("WAVE".toByteArray(Charsets.US_ASCII))
++        b.put("fmt ".toByteArray(Charsets.US_ASCII))
++        b.putInt(16)
++        b.putShort(1)
++        b.putShort(ch.toShort())
++        b.putInt(rate)
++        b.putInt(rate * ch * 2)
++        b.putShort((ch * 2).toShort())
++        b.putShort(16)
++        b.put("data".toByteArray(Charsets.US_ASCII))
++        b.putInt(dataBytes.toInt())
++        return b.array()
++    }
++
++    /** Encodes a 16-bit stereo 44.1 kHz WAV into an AAC-LC .m4a at [bitrate] bits per second. */
++    fun encodeAac(wav: File, out: File, bitrate: Int, cancelled: () -> Boolean) {
++        val src = WavSource(wav)
++        var codec: MediaCodec? = null
++        var muxer: MediaMuxer? = null
++        var muxStarted = false
++        try {
++            val fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, RATE, 2)
++            fmt.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
++            fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
++            fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 65536)
++            val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
++            codec = c
++            c.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
++            c.start()
++            val mx = MediaMuxer(out.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
++            muxer = mx
++            var track = -1
++            val info = MediaCodec.BufferInfo()
++            val buf = ByteArray(8192)
++            var inputDone = false
++            var outputDone = false
++            var framesFed = 0L
++            while (!outputDone) {
++                if (cancelled()) throw CancellationException("cancelled")
++                if (!inputDone) {
++                    val ii = c.dequeueInputBuffer(10_000)
++                    if (ii >= 0) {
++                        val ib = c.getInputBuffer(ii)!!
++                        ib.clear()
++                        val want = min(ib.remaining(), buf.size) / 4 * 4
++                        val n = src.readSequential(buf, want)
++                        val pts = framesFed * 1_000_000L / RATE
++                        if (n <= 0) {
++                            c.queueInputBuffer(ii, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
++                            inputDone = true
++                        } else {
++                            ib.put(buf, 0, n)
++                            c.queueInputBuffer(ii, 0, n, pts, 0)
++                            framesFed += n / 4
++                        }
++                    }
++                }
++                val oi = c.dequeueOutputBuffer(info, 10_000)
++                if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
++                    track = mx.addTrack(c.outputFormat)
++                    mx.start()
++                    muxStarted = true
++                } else if (oi >= 0) {
++                    val ob = c.getOutputBuffer(oi)!!
++                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) info.size = 0
++                    if (info.size > 0 && muxStarted) {
++                        ob.position(info.offset)
++                        ob.limit(info.offset + info.size)
++                        mx.writeSampleData(track, ob, info)
++                    }
++                    c.releaseOutputBuffer(oi, false)
++                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
++                }
++            }
++        } finally {
++            try { codec?.stop() } catch (_: Exception) {}
++            try { codec?.release() } catch (_: Exception) {}
++            try { if (muxStarted) muxer?.stop() } catch (_: Exception) {}
++            try { muxer?.release() } catch (_: Exception) {}
++            src.close()
++        }
++    }
++
++    /** Decodes an .m4a back into a 16-bit PCM WAV that [WavSource] can read. */
++    fun decodeToWav(src: File, out: File, cancelled: () -> Boolean) {
++        val ex = MediaExtractor()
++        var codec: MediaCodec? = null
++        try {
++            ex.setDataSource(src.path)
++            var track = -1
++            var inFormat: MediaFormat? = null
++            for (i in 0 until ex.trackCount) {
++                val f = ex.getTrackFormat(i)
++                if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
++                    track = i
++                    inFormat = f
++                    break
++                }
++            }
++            if (track < 0 || inFormat == null) throw IllegalStateException("Tidak ada trek audio: ${src.name}")
++            ex.selectTrack(track)
++            var rate = inFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
++            var channels = inFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
++            var isFloat = false
++
++            val c = MediaCodec.createDecoderByType(inFormat.getString(MediaFormat.KEY_MIME)!!)
++            codec = c
++            c.configure(inFormat, null, null, 0)
++            c.start()
++
++            val info = MediaCodec.BufferInfo()
++            var inputDone = false
++            var outputDone = false
++            var dataBytes = 0L
++            BufferedOutputStream(FileOutputStream(out), 1 shl 16).use { os ->
++                os.write(wavHeader(0, rate, channels))
++                while (!outputDone) {
++                    if (cancelled()) throw CancellationException("cancelled")
++                    if (!inputDone) {
++                        val ii = c.dequeueInputBuffer(10_000)
++                        if (ii >= 0) {
++                            val ib = c.getInputBuffer(ii)!!
++                            val n = ex.readSampleData(ib, 0)
++                            if (n < 0) {
++                                c.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
++                                inputDone = true
++                            } else {
++                                c.queueInputBuffer(ii, 0, n, ex.sampleTime, 0)
++                                ex.advance()
++                            }
++                        }
++                    }
++                    val oi = c.dequeueOutputBuffer(info, 10_000)
++                    if (oi >= 0) {
++                        if (info.size > 0) {
++                            val ob = c.getOutputBuffer(oi)!!
++                            ob.position(info.offset)
++                            ob.limit(info.offset + info.size)
++                            ob.order(ByteOrder.LITTLE_ENDIAN)
++                            if (isFloat) {
++                                val fb = ob.asFloatBuffer()
++                                val n = fb.remaining()
++                                val bb = ByteBuffer.allocate(n * 2).order(ByteOrder.LITTLE_ENDIAN)
++                                for (k in 0 until n) {
++                                    val v = (fb.get() * 32768f).coerceIn(-32768f, 32767f)
++                                    bb.putShort(v.toInt().toShort())
++                                }
++                                os.write(bb.array(), 0, n * 2)
++                                dataBytes += n * 2L
++                            } else {
++                                val arr = ByteArray(info.size)
++                                ob.get(arr)
++                                os.write(arr)
++                                dataBytes += info.size
++                            }
++                        }
++                        c.releaseOutputBuffer(oi, false)
++                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
++                    } else if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
++                        val nf = c.outputFormat
++                        rate = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE)
++                        channels = nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
++                        isFloat = nf.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
++                            nf.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT
++                    }
++                }
++            }
++            RandomAccessFile(out, "rw").use { raf ->
++                raf.seek(0)
++                raf.write(wavHeader(dataBytes, rate, channels))
++            }
++        } finally {
++            try { codec?.stop() } catch (_: Exception) {}
++            try { codec?.release() } catch (_: Exception) {}
++            ex.release()
++        }
++    }
++}
+diff --git a/app-test/app/src/main/kotlin/com/androidemucs/stemtest/StemMixer.kt b/app-test/app/src/main/kotlin/com/androidemucs/stemtest/StemMixer.kt
+new file mode 100644
+index 0000000..a3d3898
+--- /dev/null
++++ b/app-test/app/src/main/kotlin/com/androidemucs/stemtest/StemMixer.kt
+@@ -0,0 +1,171 @@
++package com.androidemucs.stemtest
++
++import android.media.AudioAttributes
++import android.media.AudioFormat
++import android.media.AudioTrack
++import android.os.Process
++import java.io.File
++import kotlin.math.max
++import kotlin.math.min
++
++/**
++ * Plays several stem WAV files at once through ONE AudioTrack, so they stay in
++ * sync and seeking is exact. Each stem has its own gain; a mixer thread sums them.
++ */
++class StemMixer(files: List<File>) {
++    private companion object {
++        const val SR = 44100
++        const val CHUNK = 2048 // frames per mixing step (~46 ms)
++    }
++
++    private val srcs = files.map { WavSource(it) }
++    val count = srcs.size
++    private val totalFrames: Long = srcs.minOf { it.frames }
++
++    /** Peak level 0..1 of each stem in the last mixed block (after its gain). */
++    val levels = FloatArray(count)
++
++    @Volatile private var gains = FloatArray(count) { 1f }
++    @Volatile private var playing = false
++    @Volatile private var released = false
++    @Volatile private var seekReq = -1L
++    @Volatile private var readPos = 0L
++
++    @Volatile var onEnded: (() -> Unit)? = null
++    @Volatile var onError: ((String) -> Unit)? = null
++
++    private val thread = Thread { loop() }.apply {
++        name = "stem-mixer"
++        start()
++    }
++
++    val isPlaying: Boolean get() = playing
++    val durationMs: Long get() = totalFrames * 1000L / SR
++    val positionMs: Long
++        get() {
++            val s = seekReq
++            return (if (s >= 0) s else readPos) * 1000L / SR
++        }
++
++    fun setMix(vol: IntArray, mute: BooleanArray, solo: BooleanArray) {
++        val anySolo = solo.any { it }
++        gains = FloatArray(count) { i -> if (mute[i] || (anySolo && !solo[i])) 0f else vol[i] / 100f }
++    }
++
++    fun play() { playing = true }
++
++    fun pause() { playing = false }
++
++    fun seekToMs(ms: Long) {
++        seekReq = (ms * SR / 1000L).coerceIn(0L, totalFrames)
++    }
++
++    fun release() {
++        released = true
++        playing = false
++        try { thread.join(1000) } catch (_: InterruptedException) {}
++        srcs.forEach { it.close() }
++    }
++
++    private fun buildTrack(): AudioTrack {
++        val minBuf = AudioTrack.getMinBufferSize(SR, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)
++        val bytes = max(minBuf, 8192 * 4)
++        return AudioTrack.Builder()
++            .setAudioAttributes(
++                AudioAttributes.Builder()
++                    .setUsage(AudioAttributes.USAGE_MEDIA)
++                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
++                    .build()
++            )
++            .setAudioFormat(
++                AudioFormat.Builder()
++                    .setSampleRate(SR)
++                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
++                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
++                    .build()
++            )
++            .setBufferSizeInBytes(bytes)
++            .setTransferMode(AudioTrack.MODE_STREAM)
++            .build()
++    }
++
++    private fun loop() {
++        var track: AudioTrack? = null
++        try {
++            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
++            val tr = buildTrack()
++            track = tr
++            val readBuf = ByteArray(CHUNK * 4)
++            val acc = FloatArray(CHUNK * 2)
++            val out = ShortArray(CHUNK * 2)
++            var trackPlaying = false
++            while (!released) {
++                val sr = seekReq
++                if (sr >= 0) {
++                    seekReq = -1L
++                    readPos = sr
++                    tr.pause()
++                    tr.flush()
++                    trackPlaying = false
++                }
++                if (!playing) {
++                    if (trackPlaying) {
++                        tr.pause()
++                        trackPlaying = false
++                    }
++                    java.util.Arrays.fill(levels, 0f)
++                    Thread.sleep(15)
++                    continue
++                }
++                if (readPos >= totalFrames) {
++                    // Let the buffered tail finish, then report the end.
++                    tr.stop()
++                    trackPlaying = false
++                    playing = false
++                    readPos = 0L
++                    onEnded?.invoke()
++                    continue
++                }
++                if (!trackPlaying) {
++                    tr.play()
++                    trackPlaying = true
++                }
++                val n = min(CHUNK.toLong(), totalFrames - readPos).toInt()
++                val m = n * 2
++                java.util.Arrays.fill(acc, 0, m, 0f)
++                val g = gains
++                for (s in 0 until count) {
++                    val gs = g[s]
++                    if (gs == 0f) {
++                        levels[s] = 0f
++                        continue
++                    }
++                    srcs[s].readFrames(readPos, readBuf, n)
++                    var pk = 0
++                    var j = 0
++                    while (j < m) {
++                        val lo = readBuf[2 * j].toInt() and 0xFF
++                        val hi = readBuf[2 * j + 1].toInt()
++                        val v = (hi shl 8) or lo
++                        val a = if (v < 0) -v else v
++                        if (a > pk) pk = a
++                        acc[j] += v * gs
++                        j++
++                    }
++                    levels[s] = min(1f, pk * gs / 32768f)
++                }
++                for (j in 0 until m) {
++                    val v = acc[j]
++                    out[j] = (if (v > 32767f) 32767f else if (v < -32768f) -32768f else v).toInt().toShort()
++                }
++                tr.write(out, 0, m)
++                readPos += n
++            }
++        } catch (e: Throwable) {
++            if (!released) onError?.invoke(e.message ?: e.javaClass.simpleName)
++        } finally {
++            try { track?.stop() } catch (_: Exception) {}
++            try { track?.release() } catch (_: Exception) {}
++        }
++    }
++}
+diff --git a/app-test/app/src/main/kotlin/com/androidemucs/stemtest/WavFile.kt b/app-test/app/src/main/kotlin/com/androidemucs/stemtest/WavFile.kt
+new file mode 100644
+index 0000000..945c1fb
+--- /dev/null
++++ b/app-test/app/src/main/kotlin/com/androidemucs/stemtest/WavFile.kt
+@@ -0,0 +1,83 @@
++package com.androidemucs.stemtest
++
++import java.io.Closeable
++import java.io.File
++import java.io.RandomAccessFile
++import kotlin.math.min
++
++private fun le16(b: ByteArray, o: Int): Int = (b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8)
++
++private fun le32(b: ByteArray, o: Int): Long =
++    (le16(b, o).toLong()) or (le16(b, o + 2).toLong() shl 16)
++
++/** Reader for the 16-bit stereo 44.1 kHz WAV files the engine writes. */
++class WavSource(private val file: File) : Closeable {
++    private val raf = RandomAccessFile(file, "r")
++    private val layout: LongArray = try {
++        parse()
++    } catch (e: Throwable) {
++        raf.close()
++        throw e
++    }
++    private var seq = 0L
++
++    /** Byte offset of the first sample. */
++    val dataStart: Long get() = layout[0]
++
++    /** Number of stereo frames. */
++    val frames: Long get() = layout[1]
++
++    private fun parse(): LongArray {
++        val head = ByteArray(12)
++        raf.readFully(head)
++        if (String(head, 0, 4, Charsets.US_ASCII) != "RIFF" || String(head, 8, 4, Charsets.US_ASCII) != "WAVE") {
++            throw IllegalStateException("Bukan file WAV: ${file.name}")
++        }
++        val ch = ByteArray(8)
++        while (raf.filePointer + 8 <= raf.length()) {
++            raf.readFully(ch)
++            val id = String(ch, 0, 4, Charsets.US_ASCII)
++            val len = le32(ch, 4)
++            if (id == "fmt ") {
++                val f = ByteArray(16)
++                raf.readFully(f)
++                val channels = le16(f, 2)
++                val rate = le32(f, 4)
++                val bits = le16(f, 14)
++                if (channels != 2 || rate != 44100L || bits != 16) {
++                    throw IllegalStateException("Format WAV tidak didukung (${file.name}): $channels ch, $rate Hz, $bits bit")
++                }
++                raf.seek(raf.filePointer + (len - 16) + (len and 1L))
++            } else if (id == "data") {
++                val start = raf.filePointer
++                val avail = raf.length() - start
++                val bytes = if (len <= 0L || len > avail) avail else len
++                return longArrayOf(start, bytes / 4)
++            } else {
++                raf.seek(raf.filePointer + len + (len and 1L))
++            }
++        }
++        throw IllegalStateException("File WAV tanpa data: ${file.name}")
++    }
++
++    /** Random access: reads [n] frames starting at [startFrame] into [buf]. */
++    fun readFrames(startFrame: Long, buf: ByteArray, n: Int) {
++        raf.seek(dataStart + startFrame * 4)
++        raf.readFully(buf, 0, n * 4)
++    }
++
++    /** Sequential read of up to [maxBytes] (a multiple of 4). Returns 0 at the end. */
++    fun readSequential(buf: ByteArray, maxBytes: Int): Int {
++        val remain = (frames - seq) * 4
++        val n = min(maxBytes.toLong(), remain).toInt()
++        if (n <= 0) return 0
++        raf.seek(dataStart + seq * 4)
++        raf.readFully(buf, 0, n)
++        seq += n / 4
++        return n
++    }
++
++    override fun close() {
++        try { raf.close() } catch (_: Exception) {}
++    }
++}
